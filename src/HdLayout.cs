@@ -14,6 +14,7 @@ namespace Imp2Net.Graphics
         public readonly long Generation;
         public readonly PixelRect Map, Sidebar, SidebarMain, SidebarDataFoot, SidebarBottomBorder, SidebarFooter, SidebarLeftFoot, SidebarRightFoot, Top, Bottom, Menu;
         public readonly int SidebarWidth;
+        internal const int SidebarBaseTop = 510, SidebarLeftBaseEnd = 620, SidebarRightBaseStart = 758;
 
         public HdLayout(int width, int height, double uiScale, double dpiScale, double sidebarFraction, long generation)
         {
@@ -34,13 +35,13 @@ namespace Imp2Net.Graphics
             SidebarWidth = Edge(214);
             int left = Edge(10), top = Edge(58), bottom = height - Edge(30), right = width - SidebarWidth;
             Map = new PixelRect(left, top, right, bottom);
-            // Unit information reaches the bottom of the original canvas. Keep
-            // all 600 content rows together; only the two decorative feet move.
+            // Keep unit information together in the center. Anchor the full
+            // column bases, including the molding above the buttons, below it.
             Sidebar = new PixelRect(right, 0, width, Edge(600));
-            SidebarFooter = new PixelRect(right,height-Edge(60),width,height);
-            SidebarLeftFoot = new PixelRect(right,SidebarFooter.Top,right+Edge(34),height);
-            SidebarRightFoot = new PixelRect(width-Edge(36),SidebarFooter.Top,width,height);
-            int mainBottom=Math.Min(Edge(540),SidebarFooter.Top);
+            SidebarFooter = new PixelRect(right,height-Edge(600-SidebarBaseTop),width,height);
+            SidebarLeftFoot = new PixelRect(right,SidebarFooter.Top,right+Edge(SidebarLeftBaseEnd-586),height);
+            SidebarRightFoot = new PixelRect(right+Edge(SidebarRightBaseStart-586),SidebarFooter.Top,width,height);
+            int mainBottom=Math.Min(Edge(SidebarBaseTop),SidebarFooter.Top);
             SidebarMain=new PixelRect(right,0,width,mainBottom);
             SidebarDataFoot=new PixelRect(SidebarLeftFoot.Right,mainBottom,SidebarRightFoot.Left,Edge(592));
             SidebarBottomBorder=new PixelRect(SidebarLeftFoot.Right,height-Edge(8),SidebarRightFoot.Left,height);
@@ -50,7 +51,9 @@ namespace Imp2Net.Graphics
             if (width == 800 && height == 600) groupLeft = 0;
             Top = new PixelRect(groupLeft, 0, groupLeft + groupWidth, top);
             Bottom = new PixelRect(groupLeft, bottom, groupLeft + groupWidth, height);
-            double menuScale = Math.Min(Scale, Math.Min(width / 800.0, height / 600.0));
+            // Full-screen management pages need their own fitted canvas. The
+            // compact map sidebar must not cap the text and controls here.
+            double menuScale = Math.Min(width / 800.0, height / 600.0);
             int mw = Round(800 * menuScale), mh = Round(600 * menuScale);
             Menu = new PixelRect((width - mw) / 2, (height - mh) / 2, (width - mw) / 2 + mw, (height - mh) / 2 + mh);
         }
@@ -64,8 +67,10 @@ namespace Imp2Net.Graphics
         { return new GeometryPoint(dest.Left + (x-source.Left) * dest.Width / source.Width,
             dest.Top + (y-source.Top) * dest.Height / source.Height); }
         static readonly PixelRect TopSource = new PixelRect(0,0,586,58), BottomSource = new PixelRect(0,570,586,600),
-            SidebarSource = new PixelRect(586,0,800,540), DataFootSource = new PixelRect(620,540,764,592), BorderSource = new PixelRect(620,592,764,600),
-            LeftFootSource = new PixelRect(586,540,620,600), RightFootSource = new PixelRect(764,540,800,600), MenuSource = new PixelRect(0,0,800,600);
+            SidebarSource = new PixelRect(586,0,800,SidebarBaseTop), DataFootSource = new PixelRect(SidebarLeftBaseEnd,SidebarBaseTop,SidebarRightBaseStart,592),
+            BorderSource = new PixelRect(SidebarLeftBaseEnd,592,SidebarRightBaseStart,600),
+            LeftFootSource = new PixelRect(586,SidebarBaseTop,SidebarLeftBaseEnd,600), RightFootSource = new PixelRect(SidebarRightBaseStart,SidebarBaseTop,800,600),
+            MenuSource = new PixelRect(0,0,800,600);
         public bool TryUiToLogical(double x, double y, bool map, out GeometryPoint point)
         {
             if (!map) { point = Inverse(Menu,MenuSource,x,y); return Menu.Contains(x,y); }
@@ -84,10 +89,10 @@ namespace Imp2Net.Graphics
         {
             if (!map) return Forward(Menu,MenuSource,x,y);
             if (x >= 586) {
-                if(y>=540 && x<620) return Forward(SidebarLeftFoot,LeftFootSource,x,y);
-                if(y>=540 && x>=764) return Forward(SidebarRightFoot,RightFootSource,x,y);
+                if(y>=SidebarBaseTop && x<SidebarLeftBaseEnd) return Forward(SidebarLeftFoot,LeftFootSource,x,y);
+                if(y>=SidebarBaseTop && x>=SidebarRightBaseStart) return Forward(SidebarRightFoot,RightFootSource,x,y);
                 if(y>=592) return Forward(SidebarBottomBorder,BorderSource,x,y);
-                if(y>=540) return Forward(SidebarDataFoot,DataFootSource,x,y);
+                if(y>=SidebarBaseTop) return Forward(SidebarDataFoot,DataFootSource,x,y);
                 return Forward(SidebarMain,SidebarSource,x,y);
             }
             if (y >= 570) return Forward(Bottom,BottomSource,x,y);

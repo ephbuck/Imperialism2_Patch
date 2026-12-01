@@ -1,0 +1,12 @@
+---
+description: Keep the local Imperialism II patched installation current
+alwaysApply: true
+---
+
+# Local patch deployment
+
+For changes to the game patch, build and run the relevant checks, then deploy to `C:\Users\ephbu\Documents\GitHub\Imperialism2_Patch\Imperialism II - Patched` as part of the same task.
+
+From the repository root, run `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\src\BuildWindowedMap.ps1 -GameDirectory '.\Imperialism II - Patched'`. Preserve saves, assets, and existing settings. Let the user close the game if it is running.
+
+Verify the installed EXE and DLL hashes against the build output and the installation's `hd-build.json`. Report whether deployment completed or what blocked it.

@@ -16,6 +16,7 @@ Push-Location $repo
 try {
     & (Join-Path $PSScriptRoot 'TestMapViewportGeometry.ps1')
     Run-Test 'TestHdLayout' @('src\MapViewportGeometry.cs','src\HdLayout.cs','tests\TestHdLayout.cs')
+    Run-Test 'TestMinimapViewportGeometry' @('src\MapViewportGeometry.cs','src\HdLayout.cs','tests\TestMinimapViewportGeometry.cs')
     Run-Test 'TestNativeMapCache' @('src\NativeMapCache.cs','tests\TestNativeMapCache.cs') @((Join-Path $repo 'ImpII.exe'))
     Run-Test 'TestNativeMapInput' @('src\NativeMapInput.cs','tests\TestNativeMapInput.cs')
     Run-Test 'TestNativeMapEdges' @('src\NativeMapInput.cs','tests\TestNativeMapEdges.cs') @((Join-Path $repo 'ImpII.exe'))
@@ -26,8 +27,12 @@ try {
     & node --check (Join-Path $repo 'src\graphics\observe-rendering.js')
     if($LASTEXITCODE -ne 0){throw 'Rendering probe syntax failed'}
     & (Join-Path $PSScriptRoot 'BuildWindowedMap.ps1') -BuildOnly
+    $localGame = Join-Path $repo 'Imperialism II - Patched'
+    $artTestArgs = @()
+    if ((Test-Path -LiteralPath (Join-Path $localGame 'Data\GWorld.rsrc') -PathType Leaf) -and
+        (Test-Path -LiteralPath (Join-Path $localGame 'Data\MapView.rsrc') -PathType Leaf)) { $artTestArgs = @($localGame) }
     Run-Test 'TestWindowedMapBridge' @('src\MapViewportGeometry.cs','src\HdLayout.cs','src\NativeMapCache.cs','src\NativeMapInput.cs',
-        'src\NativeMapRenderer.cs','src\WindowedMapBridge.cs','tests\TestWindowedMapBridge.cs')
+        'src\NativeMapRenderer.cs','src\WindowedMapBridge.cs','tests\TestWindowedMapBridge.cs') $artTestArgs
     if(-not $SkipMultiplayer) {
         Run-Test 'TestMultiplayer' @('tests\TestMultiplayer.cs') @((Join-Path $repo 'obj\windowed-map\dplayx.dll'))
     }

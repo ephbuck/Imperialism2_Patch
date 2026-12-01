@@ -43,6 +43,10 @@ class TestHdLayout
             Check(!g.TryUiToLogical(g.Map.Right-1,g.Map.Top+1,true,out unused),"map interior is not UI");
             if(g.Top.Left>0) Check(!g.TryUiToLogical(g.Top.Left-1,1,true,out unused),"filler cannot activate a control");
             Check(g.Generation==42,"immutable generation");
+            Check(g.Menu.Left>=0 && g.Menu.Top>=0 && g.Menu.Right<=g.Width && g.Menu.Bottom<=g.Height,"full-screen canvas fits");
+            Check(g.Menu.Width==g.Width || g.Menu.Height==g.Height,"management pages fill the available width or height");
+            HdLayout compact=new HdLayout(g.Width,g.Height,.75,1,.2,44);
+            Check(g.Menu.Width==compact.Menu.Width && g.Menu.Height==compact.Menu.Height,"management scale is independent of sidebar/DPI scale");
             HdLayout other=new HdLayout(g.Width,g.Height,1,dpi,.2,43);
             // Changing UI settings may move the map origin but a native map
             // interval remains exactly 64 physical pixels in both snapshots.

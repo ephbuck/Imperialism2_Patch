@@ -45,6 +45,11 @@ namespace Imp2Net
                     return new WindowedMapBridge.Point { X=px,Y=py };
                 };
                 WindowedMapBridge.MapMouseMessage = NativeMapInput.HandleMouse;
+                // GrandCycle uses 16 ms ticks. Shorten the civilian feedback window
+                // from 80 ticks to 16 so the order is visible before selection advances.
+                const int cycleDelay = 0x60be6b;
+                NativePatch.Require(cycleDelay, new byte[] { 0xbd, 0x1e, 0, 0, 0, 0x75, 0x05, 0xbd, 0x50, 0, 0, 0 });
+                NativePatch.Write(cycleDelay + 8, new byte[] { 16 });
                 WindowedMapBridge.Initialize(reserved);
                 NativeMapRenderer.Log("Startup complete.");
             }

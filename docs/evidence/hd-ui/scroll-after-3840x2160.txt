@@ -1,0 +1,3 @@
+3840x2160, map=3036x1844, sidebar=768 (20.0 %), UI=3.589
+frames=864, recentDrawSamples=600, drawP50Ms=28.303, drawP95Ms=33.521, camera=(5184,1216), terrainRestores=3, terrainRestoreMisses=0, terrainRestoreErrors=0
+generation=4, dpiScale=1.000, presentSamples=600, presentP50Ms=5.659, presentP95Ms=6.584, privateBytes=86372352, workingSetBytes=97562624, gdiHandles=400, nativeBitmapCopies=867, nativeBitmapFallbacks=0

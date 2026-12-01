@@ -40,6 +40,7 @@ namespace Imp2Net
         private static bool installed;
         private static int viewportWidth = 800, viewportHeight = 600;
         private static int mapLeft=10,mapTop=58,mapWidth=576,mapHeight=512;
+        internal const int ParkedMapCoordinate = -1000;
         private static int edgeScrollMargin=128;
         public static int EdgeScrollMargin { get { return edgeScrollMargin; } }
         public static void SetEdgeScrollMargin(int pixels) { edgeScrollMargin=Math.Max(8,Math.Min(128,pixels)); }
@@ -68,8 +69,14 @@ namespace Imp2Net
                 IntPtr map = activeMap;
                 if (map == IntPtr.Zero || !installed || isShown == null) return false;
                 int table = Marshal.ReadInt32(map);
-                return (table == 0x703900 || table == 0x703B90 || table == 0x703E20) && isShown(map) != 0;
+                return (table == 0x703900 || table == 0x703B90 || table == 0x703E20) && !IsParkedMapView(map) && isShown(map) != 0;
             }
+        }
+
+        internal static bool IsParkedMapView(IntPtr map)
+        {
+            // ZoomOut moves the detail pane to (-1000,-1000) without changing IsShown.
+            return Marshal.ReadInt32(map, 0x24) == ParkedMapCoordinate && Marshal.ReadInt32(map, 0x28) == ParkedMapCoordinate;
         }
 
         public static void SetActiveMap(IntPtr map) { if (activeMap != map) pressedButtons = 0; activeMap = map; }
@@ -228,6 +235,13 @@ namespace Imp2Net
                 X=physicalX-mapLeft<band ? 0 : mapLeft+mapWidth-physicalX<=band ? nativeWidth-1 : nativeWidth/2,
                 Y=physicalY-mapTop<band ? 0 : mapTop+mapHeight-physicalY<=band ? nativeHeight-1 : nativeHeight/2
             };
+        }
+        internal static Point LimitVerticalEdge(Point edge,int nativeHeight,int cameraY,int visibleHeight)
+        {
+            if(edge.X<=-200 || edge.Y<=-200 || nativeHeight<10)return edge;
+            int lastRow=Math.Max(0,(3840-visibleHeight)/64)*64;
+            if((edge.Y<=4 && cameraY<=0) || (edge.Y>=nativeHeight-4 && cameraY>=lastRow))edge.Y=nativeHeight/2;
+            return edge;
         }
 
         private static void DecodePoint(IntPtr self, IntPtr point, IntPtr column, IntPtr row, IntPtr subregion)

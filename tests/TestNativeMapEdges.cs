@@ -60,6 +60,17 @@ class TestNativeMapEdges
             }
             }
             NativeMapInput.SetEdgeScrollMargin(-1);if(NativeMapInput.EdgeScrollMargin!=8)throw new Exception("Edge margin minimum missing");checks++;
+            foreach(int visibleHeight in new[]{512,795,1229,1844})
+            foreach(int nativeHeight in new[]{512,600,900})
+            foreach(int x in new[]{0,288,575}) {
+                int horizontal=x==0?8:x==575?4:0;
+                var north=NativeMapInput.LimitVerticalEdge(new NativeMapInput.Point{X=x,Y=0},nativeHeight,0,visibleHeight);
+                if(classify(north.X,north.Y,576,nativeHeight)!=horizontal)throw new Exception("North clamp lost horizontal corner direction");checks++;
+                var south=NativeMapInput.LimitVerticalEdge(new NativeMapInput.Point{X=x,Y=nativeHeight-1},nativeHeight,((3840-visibleHeight)/64)*64,visibleHeight);
+                if(classify(south.X,south.Y,576,nativeHeight)!=horizontal)throw new Exception("South clamp lost horizontal corner direction");checks++;
+                var moving=NativeMapInput.LimitVerticalEdge(new NativeMapInput.Point{X=x,Y=0},nativeHeight,64,visibleHeight);
+                if(classify(moving.X,moving.Y,576,nativeHeight)!=(horizontal|1))throw new Exception("Legal northward movement suppressed");checks++;
+            }
             NativeMapInput.SetEdgeScrollMargin(999);if(NativeMapInput.EdgeScrollMargin!=128)throw new Exception("Edge margin maximum missing");checks++;
             NativeMapInput.Clear();
             if(NativeMapInput.EdgeScrollPoint(40,200,800,600).X!=-1000)throw new Exception("Inactive map can scroll");checks++;

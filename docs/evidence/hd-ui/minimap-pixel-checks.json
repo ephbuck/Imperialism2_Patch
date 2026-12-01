@@ -1,0 +1,41 @@
+[
+  {
+    "Client": "1280x900",
+    "MapWidth": 1012,
+    "MapHeight": 795,
+    "UiPngSha256": "DF47A27BD6076E7DB7145DFAA5A3DA8FA69F2614682638B80DA3979634FF6AB5",
+    "MarkerLeft": 672.0,
+    "MarkerTop": 111.0,
+    "MarkerWidth": 32.0,
+    "MarkerHeight": 25.0,
+    "WhitePixels": 110,
+    "ExpectedWidth": 32.0,
+    "ExpectedHeight": 25.0
+  },
+  {
+    "Client": "3440x1440",
+    "MapWidth": 2902,
+    "MapHeight": 1229,
+    "UiPngSha256": "00DF516DD0B4D983E0867AE5375E66FFA2A01496497C0FD893E3C45ACA9AE8F3",
+    "MarkerLeft": 642.0,
+    "MarkerTop": 105.0,
+    "MarkerWidth": 91.0,
+    "MarkerHeight": 38.0,
+    "WhitePixels": 254,
+    "ExpectedWidth": 91.0,
+    "ExpectedHeight": 38.0
+  },
+  {
+    "Client": "1200x1800",
+    "MapWidth": 949,
+    "MapHeight": 1701,
+    "UiPngSha256": "68A318584B08C13026D4D29E1E70AAB9D38DF6E910879F98265DB38CBC8084E2",
+    "MarkerLeft": 674.0,
+    "MarkerTop": 97.0,
+    "MarkerWidth": 30.0,
+    "MarkerHeight": 53.0,
+    "WhitePixels": 162,
+    "ExpectedWidth": 30.0,
+    "ExpectedHeight": 53.0
+  }
+]

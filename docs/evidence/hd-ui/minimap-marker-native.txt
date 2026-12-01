@@ -1,0 +1,167 @@
+Static disassembly from the installed Rizin executable, not REA Evidence.
+Target ImpII.exe SHA256 998384BB696F02D37A6725CEA33F98BC2CA711B803C2638BED07A91D687CA7CC
+Native minimap size setter 0x60ECD0, viewport origins, and old whole-tile marker.
+The marker prefix is redirected conditionally; inactive maps execute its original instructions.
+
+            0x0060ecd0      mov   eax, dword [esp+0x04]
+            0x0060ecd4      mov   edx, dword [eax]
+            0x0060ecd6      mov   dword [ecx+0x9c], edx
+            0x0060ecdc      mov   eax, dword [eax+0x04]
+            0x0060ecdf      mov   dword [ecx+0xa0], eax
+            0x0060ece5      mov   eax, dword [ecx+0x34]
+            0x0060ece8      cdq
+            0x0060ece9      sub   eax, edx
+            0x0060eceb      mov   edx, dword [ecx+0x9c]
+            0x0060ecf1      sar   eax, 0x01
+            0x0060ecf3      sub   eax, edx
+            0x0060ecf5      sub   eax, 0x02
+            0x0060ecf8      mov   dword [ecx+0x94], eax
+            0x0060ecfe      mov   eax, dword [ecx+0x38]
+            0x0060ed01      cdq
+            0x0060ed02      sub   eax, edx
+            0x0060ed04      mov   edx, dword [ecx+0xa0]
+            0x0060ed0a      sar   eax, 0x01
+            0x0060ed0c      sub   eax, edx
+            0x0060ed0e      mov   edx, dword [ecx]
+            0x0060ed10      sub   eax, 0x02
+            0x0060ed13      mov   dword [ecx+0x98], eax
+            0x0060ed19      call  dword [edx+0xe8]                     ; 232
+            0x0060ed1f      ret   0x04
+            0x0060ed6d      mov   ecx, dword [0x7606f4]                ; [0x7606f4:4]=0
+            0x0060ed73      push  edi
+            0x0060ed74      mov   eax, 0x4bda12f7
+            0x0060ed79      push  ebp
+            0x0060ed7a      movsx edi, word [ecx+0x06]
+            0x0060ed7e      imul  edi
+            0x0060ed80      sar   edx, 0x05
+            0x0060ed83      mov   eax, edx
+            0x0060ed85      mov   ebp, dword [esi+0x34]
+            0x0060ed88      shr   eax, 0x1f
+            0x0060ed8b      add   edx, eax
+            0x0060ed8d      mov   eax, edi
+            0x0060ed8f      mov   ecx, edx
+            0x0060ed91      mov   edi, 0x6c                            ; 'l' ; 108
+            0x0060ed96      cdq
+            0x0060ed97      idiv  edi
+            0x0060ed99      mov   eax, ebp
+            0x0060ed9b      push  ebx
+            0x0060ed9c      mov   ebx, dword [esi+0x38]
+            0x0060ed9f      mov   dword [esp+0x14], 0x00
+            0x0060eda7      mov   edi, edx
+            0x0060eda9      cdq
+            0x0060edaa      sub   eax, edx
+            0x0060edac      mov   edx, dword [esi+0x9c]
+            0x0060edb2      sar   eax, 0x01
+            0x0060edb4      sub   eax, edx
+            0x0060edb6      cdq
+            0x0060edb7      sub   eax, edx
+            0x0060edb9      sar   eax, 0x01
+            0x0060edbb      sub   edi, eax
+            0x0060edbd      mov   eax, ebx
+            0x0060edbf      cdq
+            0x0060edc0      sub   eax, edx
+            0x0060edc2      mov   edx, dword [esi+0xa0]
+            0x0060edc8      sar   eax, 0x01
+            0x0060edca      sub   eax, edx
+            0x0060edcc      dec   edi
+            0x0060edcd      cdq
+            0x0060edce      sub   eax, edx
+            0x0060edd0      sar   eax, 0x01
+            0x0060edd2      sub   ecx, eax
+            0x0060edd4      lea   eax, dword [ebx+0x01]
+            0x0060edd7      cdq
+            0x0060edd8      sub   eax, edx
+            0x0060edda      dec   ecx
+            0x0060eddb      sar   eax, 0x01
+            0x0060eddd      test  di, di
+        ,=< 0x0060ede0      jnl   0x60ede5
+        |   0x0060ede2      add   edi, 0x6c                            ; 108
+        `-> 0x0060ede5      test  cx, cx
+        ,=< 0x0060ede8      jnl   0x60edf4
+        |   0x0060edea      add   ecx, ecx
+        |   0x0060edec      mov   dword [esp+0x14], ecx
+        |   0x0060edf0      xor   ecx, ecx
+       ,==< 0x0060edf2      jmp   0x60ee12
+       |`-> 0x0060edf4      movsx edx, ax
+       |    0x0060edf7      movsx ebp, cx
+       |    0x0060edfa      add   edx, ebp
+       |    0x0060edfc      cmp   edx, 0x3c                            ; '<' ; 60
+       |,=< 0x0060edff      jle   0x60ee12
+       ||   0x0060ee01      add   ecx, eax
+       ||   0x0060ee03      lea   edx, dword [ecx+ecx*1-0x78]
+       ||   0x0060ee07      mov   ecx, 0x3c                            ; '<' ; 60
+       ||   0x0060ee0c      mov   dword [esp+0x14], edx
+       ||   0x0060ee10      sub   ecx, eax
+       ``-> 0x0060ee12      movsx eax, di
+            0x0060ee15      mov   dword [esi+0x8c], eax
+            0x0060ee1b      xor   eax, eax
+            0x0060ee1d      movsx edx, cx
+            0x0060ee20      mov   dword [esp+0x28], eax
+            0x0060ee24      mov   dword [esp+0x2c], eax
+            0x0060ee28      mov   eax, dword [esi+0x34]
+            0x0060ee2b      mov   dword [esp+0x34], ebx
+            0x0060ee2f      mov   dword [esi+0x90], edx
+            0x0060ee35      mov   dword [esp+0x30], eax
+            0x0060ee39      add   edi, edi
+            0x0060ee3b      lea   ebx, dword [ecx+ecx*1]
+            0x0060ee3e      invalid
+            0x0060efc0      mov   al, byte [0x750164]                  ; [0x750164:1]=1
+            0x0060efc5      mov   bx, word [esi+0x94]
+            0x0060efcc      test  al, al
+        ,=< 0x0060efce      jz    0x60efd7
+        |   0x0060efd0      movsx eax, word [esp+0x14]
+       ,==< 0x0060efd5      jmp   0x60efd9
+       |`-> 0x0060efd7      xor   eax, eax
+       `--> 0x0060efd9      mov   di, word [esi+0x98]
+            0x0060efe0      push  ecx
+            0x0060efe1      add   di, ax
+            0x0060efe4      mov   eax, esp
+            0x0060efe6      mov   dword [eax], 0xffffff                ; [0xffffff:4]=-1
+            0x0060efec      call  0x4067f8
+            0x0060eff1      add   esp, 0x04
+            0x0060eff4      push  edi
+            0x0060eff5      push  ebx
+            0x0060eff6      call  0x408e13
+            0x0060effb      mov   dx, word [esi+0x9c]
+            0x0060f002      add   esp, 0x08
+            0x0060f005      shl   dx, 0x01
+            0x0060f008      add   edx, ebx
+            0x0060f00a      push  edi
+            0x0060f00b      push  edx
+            0x0060f00c      call  0x403323
+            0x0060f011      mov   ax, word [esi+0xa0]
+            0x0060f018      mov   cx, word [esi+0x9c]
+            0x0060f01f      shl   ax, 0x01
+            0x0060f022      add   esp, 0x08
+            0x0060f025      add   eax, edi
+            0x0060f027      shl   cx, 0x01
+            0x0060f02a      add   ecx, ebx
+            0x0060f02c      push  eax
+            0x0060f02d      push  ecx
+            0x0060f02e      call  0x403323
+            0x0060f033      mov   dx, word [esi+0xa0]
+            0x0060f03a      add   esp, 0x08
+            0x0060f03d      shl   dx, 0x01
+            0x0060f040      add   edx, edi
+            0x0060f042      push  edx
+            0x0060f043      push  ebx
+            0x0060f044      call  0x403323
+            0x0060f049      add   esp, 0x08
+            0x0060f04c      push  edi
+            0x0060f04d      push  ebx
+            0x0060f04e      call  0x403323
+            0x0060f053      add   esp, 0x04
+            0x0060f056      mov   eax, esp
+            0x0060f058      mov   dword [eax], 0x00
+            0x0060f05e      call  0x4067f8
+            0x0060f063      mov   eax, esp
+            0x0060f065      mov   dword [eax], 0xffffff                ; [0xffffff:4]=-1
+            0x0060f06b      call  0x402379
+            0x0060f070      add   esp, 0x04
+            0x0060f073      pop   ebx
+            0x0060f074      pop   ebp
+            0x0060f075      pop   edi
+            0x0060f076      pop   esi
+            0x0060f077      add   esp, 0x38
+            0x0060f07a      invalid
+        ,=< 0x00402f6d      jmp   0x60ed50

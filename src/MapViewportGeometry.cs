@@ -2,6 +2,23 @@ using System;
 
 namespace Imp2Net.Graphics
 {
+    public static class MinimapViewportGeometry
+    {
+        // The native world bitmap uses two minimap pixels per 64px terrain
+        // pitch. Origin fields identify the first world tile in that bitmap.
+        public static PixelRect Calculate(int cameraX,int cameraY,int mapWidth,int mapHeight,int originColumn,int originRow)
+        {
+            if(mapWidth<=0 || mapHeight<=0)throw new ArgumentOutOfRangeException("mapWidth");
+            double left=cameraX/32.0-originColumn*2;
+            left=((left%216)+216)%216; // native 108-column horizontal seam
+            int x=(int)Math.Round(left,MidpointRounding.AwayFromZero);
+            int y=(int)Math.Round(cameraY/32.0-originRow*2,MidpointRounding.AwayFromZero);
+            int w=Math.Max(1,(int)Math.Round(mapWidth/32.0,MidpointRounding.AwayFromZero));
+            int h=Math.Max(1,(int)Math.Round(mapHeight/32.0,MidpointRounding.AwayFromZero));
+            return new PixelRect(x,y,x+w,y+h);
+        }
+    }
+
     // Rectangles use half-open right/bottom edges, as Win32 RECT does.
     public struct PixelRect
     {

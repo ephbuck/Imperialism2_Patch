@@ -17,12 +17,23 @@ namespace Imp2Net
         [StructLayout(LayoutKind.Sequential)] struct MinMaxInfo { public Point Reserved, MaximumSize, MaximumPosition, MinimumTrack, MaximumTrack; }
         [StructLayout(LayoutKind.Sequential)] struct MonitorInfo { public int Size; public Rect Monitor,Work; public uint Flags; }
 
-        const uint Srccopy = 0x00CC0020, WindowStyle = 0x00CF0000, Visible = 0x10000000;
+        const uint Srccopy = 0x00CC0020, WindowStyle = 0x00CF0000, Visible = 0x10000000, Child = 0x40000000;
+        const uint ClipChildren = 0x02000000, ClipSiblings = 0x04000000;
         const int GwlStyle = -16, GwlWndProc = -4;
-        const uint NoSize = 1, NoMove = 2, NoZOrder = 4, FrameChanged = 0x20;
+        const uint NoSize = 1, NoMove = 2, NoZOrder = 4, NoActivate = 0x10, FrameChanged = 0x20;
         static IntPtr gameWindow, viewWindow, gameProcedure, viewProcedure;
         static IntPtr uiDc, uiBitmap, uiOldBitmap, mapDc, mapBitmap, mapOldBitmap;
         static IntPtr skinDc,skinBitmap,skinOldBitmap;
+        static IntPtr backgroundDc,backgroundBitmap,backgroundOldBitmap;
+        static IntPtr mapFrameArtDc, mapFrameArtBitmap, mapFrameArtOldBitmap;
+        static bool mapFrameArtLoadAttempted;
+        const int MapFrameStripWidth = 58, MapFrameArtHeight = 512;
+        const int MapFrameArtWidth = 2 * MapFrameStripWidth, DibHeaderSize = 40;
+        const int MapFramePixelOffset = DibHeaderSize + 256 * 4;
+        const uint MapFrameTransparency = 0xff00ff;
+        static IntPtr nativeCopyDc;
+        public static bool NativeBitmapCopy=true;
+        static long bitmapCopies,bitmapFallbacks;
         static IntPtr frameDc,frameBitmap,frameOldBitmap;
         static bool initialized, resizing, presenting, mapNeedsRedraw, presentQueued;
         const uint PresentMessage=0x8033;
@@ -37,12 +48,15 @@ namespace Imp2Net
         public static HdLayout Layout { get; private set; }
         static readonly List<Delegate> pinned = new List<Delegate>();
         static readonly List<KeyValuePair<IntPtr, IntPtr>> installed = new List<KeyValuePair<IntPtr, IntPtr>>();
+        static readonly Dictionary<IntPtr, Rect> menuEdits = new Dictionary<IntPtr, Rect>();
+        static readonly Stack<IntPtr> openPrompts = new Stack<IntPtr>();
         public static int ClientWidth { get; private set; }
         public static int ClientHeight { get; private set; }
         public static IntPtr ViewWindow { get { return viewWindow; } }
         public static bool IsEnabled { get { return initialized; } }
         public static bool InsideMapDraw { get { return mapDepth > 0; } }
         public static Func<bool> MapActive;
+        internal static Action RenderMapAnimations;
         public static Action<int, int> SizeChanged;
         public static Action RenderMap;
         // The callback receives physical, unscaled coordinates. Native map input
@@ -68,8 +82,11 @@ namespace Imp2Net
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate IntPtr LongDelegate(IntPtr window, int index, IntPtr value);
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate bool ShowDelegate(IntPtr window, int command);
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate bool PlacementDelegate(IntPtr window, IntPtr placement);
+        [UnmanagedFunctionPointer(CallingConvention.ThisCall)] delegate int PromptLoop(IntPtr window, uint flags);
 
         static readonly ProcedureDelegate gameHook = GameProcedure, viewHook = ViewProcedure;
+        static readonly PromptLoop promptLoopHook = RunCenteredPrompt;
+        static PromptLoop originalPromptLoop;
         [DllImport("ole32.dll")] static extern int CoInitialize(IntPtr reserved);
         [DllImport("kernel32.dll", CharSet = CharSet.Ansi)] static extern IntPtr GetModuleHandleA(string module);
         [DllImport("kernel32.dll")] static extern bool VirtualProtect(IntPtr address, UIntPtr size, uint protection, out uint oldProtection);
@@ -84,6 +101,7 @@ namespace Imp2Net
         [DllImport("user32.dll")] static extern IntPtr CallWindowProcA(IntPtr procedure, IntPtr window, uint message, IntPtr wp, IntPtr lp);
         [DllImport("user32.dll")] static extern IntPtr DefWindowProcA(IntPtr window, uint message, IntPtr wp, IntPtr lp);
         [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr window, out Rect rect);
+        [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out Rect rect);
         [DllImport("user32.dll")] static extern bool AdjustWindowRectEx(ref Rect rect, uint style, bool menu, uint exStyle);
         [DllImport("user32.dll")] static extern bool SystemParametersInfoA(uint action, uint param, out Rect rect, uint flags);
         [DllImport("user32.dll")] static extern IntPtr GetParent(IntPtr window);
@@ -101,14 +119,21 @@ namespace Imp2Net
         [DllImport("user32.dll")] static extern IntPtr MonitorFromPoint(Point point,uint flags);
         [DllImport("user32.dll")] static extern bool GetMonitorInfoA(IntPtr monitor,ref MonitorInfo info);
         [DllImport("user32.dll")] static extern int FillRect(IntPtr dc, IntPtr rect, IntPtr brush);
+        [DllImport("user32.dll")] static extern int FillRect(IntPtr dc, ref Rect rect, IntPtr brush);
         [DllImport("user32.dll")] static extern int FrameRect(IntPtr dc, IntPtr rect, IntPtr brush);
         [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
         [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleBitmap(IntPtr dc, int width, int height);
+        [DllImport("gdi32.dll")] static extern IntPtr CreateSolidBrush(uint color);
         [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc, IntPtr value);
         [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr value);
         [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
+        [DllImport("gdi32.dll")] static extern bool GdiFlush();
         [DllImport("gdi32.dll")] static extern bool BitBlt(IntPtr dest, int x, int y, int w, int h, IntPtr source, int sx, int sy, uint rop);
         [DllImport("gdi32.dll")] static extern bool StretchBlt(IntPtr dest, int x, int y, int w, int h, IntPtr source, int sx, int sy, int sw, int sh, uint rop);
+        [DllImport("gdi32.dll")] static extern uint GetPixel(IntPtr dc, int x, int y);
+        [DllImport("gdi32.dll")] static extern bool SetPixelV(IntPtr dc, int x, int y, uint color);
+        [DllImport("msimg32.dll")] static extern bool TransparentBlt(IntPtr dc, int x, int y, int width, int height, IntPtr source,
+            int sx, int sy, int sw, int sh, uint transparent);
         [DllImport("gdi32.dll")] static extern int SetStretchBltMode(IntPtr dc, int mode);
         [DllImport("gdi32.dll")] static extern int StretchDIBits(IntPtr dest, int x, int y, int w, int h, int sx, int sy, int sw, int sh, IntPtr bits, IntPtr info, uint usage, uint rop);
         [DllImport("gdi32.dll")] static extern bool Rectangle(IntPtr dc, int left, int top, int right, int bottom);
@@ -118,6 +143,8 @@ namespace Imp2Net
         [DllImport("gdi32.dll")] static extern int SaveDC(IntPtr dc);
         [DllImport("gdi32.dll")] static extern bool RestoreDC(IntPtr dc, int saved);
         [DllImport("gdi32.dll")] static extern int SelectClipRgn(IntPtr dc, IntPtr region);
+        [DllImport("gdi32.dll")] static extern int ExcludeClipRect(IntPtr dc, int left, int top, int right, int bottom);
+        [DllImport("gdi32.dll")] static extern int IntersectClipRect(IntPtr dc, int left, int top, int right, int bottom);
         [DllImport("gdi32.dll")] static extern IntPtr GetCurrentObject(IntPtr dc, uint type);
         [DllImport("gdi32.dll")] static extern bool PatBlt(IntPtr dc, int x, int y, int width, int height, uint rop);
 
@@ -134,6 +161,10 @@ namespace Imp2Net
             try
             {
                 InstallHooks();
+                // TDialogBehavior::PoseModally opens its CMcWindow before this
+                // call to CWnd::RunModalLoop. Menus and tooltips bypass it.
+                originalPromptLoop = (PromptLoop)Marshal.GetDelegateForFunctionPointer((IntPtr)0x6abc49, typeof(PromptLoop));
+                NativePatch.Write(0x49b645, NativePatch.Branch(0xe8, 0x49b645, Marshal.GetFunctionPointerForDelegate(promptLoopHook).ToInt32()));
                 initialized = true;
             }
             catch
@@ -153,6 +184,7 @@ namespace Imp2Net
             for (int i = 0; i < signature.Length; ++i)
                 if (Marshal.ReadByte(new IntPtr(0x55d070), i) != signature[i])
                     throw new InvalidOperationException("Unsupported map renderer signature.");
+            NativePatch.RequireCall(0x49b645, 0x6abc49);
             foreach (string name in new string[] { "CreateWindowExA", "SetWindowPos", "MoveWindow", "DeferWindowPos", "GetClientRect", "ScreenToClient", "ClientToScreen", "FillRect", "FrameRect", "SetWindowLongA", "ShowWindow", "SetWindowPlacement" }) ImportSlot("USER32.dll", name);
             foreach (string name in new string[] { "BitBlt", "StretchDIBits", "Rectangle", "Polyline", "LineTo", "MoveToEx" }) ImportSlot("GDI32.dll", name);
         }
@@ -197,6 +229,7 @@ namespace Imp2Net
                 if (pair[0].Trim().Equals("SidebarFraction", StringComparison.OrdinalIgnoreCase)) sidebarFraction = Math.Max(.12, Math.Min(.4,value));
                 if (pair[0].Trim().Equals("EdgeScrollMargin", StringComparison.OrdinalIgnoreCase)) NativeMapInput.SetEdgeScrollMargin((int)Math.Max(8,Math.Min(128,value)));
                 if (pair[0].Trim().Equals("Borderless", StringComparison.OrdinalIgnoreCase)) borderless = value!=0;
+                if (pair[0].Trim().Equals("NativeBitmapCopy", StringComparison.OrdinalIgnoreCase)) NativeBitmapCopy=value!=0;
             }
         }
 
@@ -272,19 +305,30 @@ namespace Imp2Net
             string className = ReadName(cls), caption = ReadName(title);
             bool view = className.IndexOf("AmbitGameWindow", StringComparison.OrdinalIgnoreCase) >= 0;
             bool game = parent == IntPtr.Zero && (view || caption.IndexOf("Imperialism", StringComparison.OrdinalIgnoreCase) >= 0);
+            // The native TEditText creates a Win32 EDIT directly on the game
+            // canvas. Windows paints it and sends input at its HWND bounds.
+            bool menuEdit = (style & Child) != 0 && parent != IntPtr.Zero && (parent == viewWindow || parent == gameWindow)
+                && className.Equals("EDIT", StringComparison.OrdinalIgnoreCase) && !Active;
+            Rect logical = new Rect();
+            if (menuEdit)
+            {
+                logical = new Rect { Left = x, Top = y, Right = x + w, Bottom = y + h };
+                MapMenuEdit(logical, out x, out y, out w, out h);
+            }
             if (game)
             {
-                style = GameStyle | Visible | 0x02000000;
+                style = GameStyle | Visible | ClipChildren;
                 ComputeCenteredFrame(style, menu != IntPtr.Zero, ex, out x, out y, out w, out h);
             }
             if (view && parent != IntPtr.Zero)
             {
                 Rect client; GetClientRect(parent, out client);
                 x = y = 0; w = Math.Max(800, client.Right); h = Math.Max(600, client.Bottom);
-                style |= 0x06000000;
+                style |= ClipChildren | ClipSiblings;
             }
             IntPtr window = CreateWindowExA(ex, cls, title, style, x, y, w, h, parent, menu, instance, param);
             if (window == IntPtr.Zero) return window;
+            if (menuEdit) menuEdits.Add(window, logical);
             if (game) { gameWindow = window; ConfigureGame(); }
             if (view)
             {
@@ -298,7 +342,7 @@ namespace Imp2Net
         static void ConfigureGame()
         {
             if (gameWindow == IntPtr.Zero || gameProcedure != IntPtr.Zero) return;
-            SetWindowLongA(gameWindow, GwlStyle, new IntPtr(unchecked((int)(GameStyle | Visible | 0x02000000))));
+            SetWindowLongA(gameWindow, GwlStyle, new IntPtr(unchecked((int)(GameStyle | Visible | ClipChildren))));
             gameProcedure = SetWindowLongA(gameWindow, GwlWndProc, Marshal.GetFunctionPointerForDelegate(gameHook));
             int x, y, outerW, outerH;
             ComputeCenteredFrame(GameStyle, false, 0, out x, out y, out outerW, out outerH);
@@ -308,12 +352,93 @@ namespace Imp2Net
         {
             if (window == gameWindow) flags |= NoSize | NoMove | NoZOrder;
             if (window == viewWindow && window != gameWindow) { x = y = 0; w = ClientWidth; h = ClientHeight; flags &= ~(NoSize | NoMove); after = IntPtr.Zero; flags |= NoZOrder; }
+            if ((flags & (NoMove | NoSize)) != (NoMove | NoSize) && openPrompts.Contains(window))
+            {
+                Point location;
+                if (TryPromptLocation(window, (flags & NoSize) == 0 ? w : 0, (flags & NoSize) == 0 ? h : 0, out location))
+                {
+                    x = location.X; y = location.Y; flags &= ~NoMove;
+                }
+            }
+            Rect previous;
+            if ((flags & (NoMove | NoSize)) != (NoMove | NoSize) && menuEdits.TryGetValue(window, out previous))
+            {
+                if ((flags & NoMove) != 0) { x = previous.Left; y = previous.Top; }
+                if ((flags & NoSize) != 0) { w = previous.Right - previous.Left; h = previous.Bottom - previous.Top; }
+                Rect logical = new Rect { Left = x, Top = y, Right = x + w, Bottom = y + h };
+                MapMenuEdit(logical, out x, out y, out w, out h);
+                if (!SetWindowPos(window, after, x, y, w, h, flags)) return false;
+                if (menuEdits.ContainsKey(window)) menuEdits[window] = logical;
+                return true;
+            }
             return SetWindowPos(window, after, x, y, w, h, flags);
+        }
+        static int RunCenteredPrompt(IntPtr nativeWindow, uint flags)
+        {
+            IntPtr window = Marshal.ReadIntPtr(nativeWindow, 0x1c); // CWnd::m_hWnd
+            IntPtr parent = GetParent(window);
+            if (window == viewWindow || parent == IntPtr.Zero || (parent != gameWindow && parent != viewWindow))
+                return originalPromptLoop(nativeWindow, flags);
+            openPrompts.Push(window);
+            try
+            {
+                CenterPrompt(window);
+                return originalPromptLoop(nativeWindow, flags);
+            }
+            finally { openPrompts.Pop(); RequestPresent(); }
+        }
+        static bool TryPromptLocation(IntPtr window, int width, int height, out Point location)
+        {
+            location = new Point();
+            IntPtr parent = GetParent(window);
+            Rect client;
+            if (parent == IntPtr.Zero || !GetClientRect(gameWindow, out client)) return false;
+            if (width <= 0 || height <= 0)
+            {
+                Rect bounds;
+                if (!GetWindowRect(window, out bounds)) return false;
+                width = bounds.Right - bounds.Left; height = bounds.Bottom - bounds.Top;
+            }
+            location.X = Math.Max(0, (client.Right - width) / 2);
+            location.Y = Math.Max(0, (client.Bottom - height) / 2);
+            if (!ClientToScreen(gameWindow, ref location)) return false;
+            return (GetWindowLongA(window, GwlStyle).ToInt32() & Child) == 0 || ScreenToClient(parent, ref location);
+        }
+        static void CenterPrompt(IntPtr window)
+        {
+            Point location;
+            if (TryPromptLocation(window, 0, 0, out location))
+                SetWindowPos(window, IntPtr.Zero, location.X, location.Y, 0, 0, NoSize | NoZOrder | NoActivate);
+        }
+        static void MapMenuEdit(Rect logical, out int x, out int y, out int width, out int height)
+        {
+            Point origin = LogicalToPhysical(new Point { X = logical.Left, Y = logical.Top }, false);
+            Point end = LogicalToPhysical(new Point { X = logical.Right, Y = logical.Bottom }, false);
+            x = origin.X; y = origin.Y; width = end.X - origin.X; height = end.Y - origin.Y;
+        }
+        static void RelayoutMenuEdits()
+        {
+            if (menuEdits.Count == 0) return;
+            foreach (IntPtr window in new List<IntPtr>(menuEdits.Keys))
+            {
+                Rect logical;
+                if (!menuEdits.TryGetValue(window, out logical)) continue;
+                int x, y, width, height;
+                MapMenuEdit(logical, out x, out y, out width, out height);
+                SetWindowPos(window, IntPtr.Zero, x, y, width, height, NoZOrder | NoActivate);
+            }
+        }
+        static void TrackChildDestruction(uint message, IntPtr wp, IntPtr lp)
+        {
+            if (message == 0x210 && (wp.ToInt32() & 0xffff) == 2) // WM_PARENTNOTIFY / WM_DESTROY
+                menuEdits.Remove(lp);
         }
         static IntPtr SetGameLong(IntPtr window, int index, IntPtr value)
         {
             if (window == gameWindow && index == GwlStyle)
-                value = new IntPtr(unchecked((int)(GameStyle | Visible | 0x02000000)));
+                value = new IntPtr(unchecked((int)(GameStyle | Visible | ClipChildren)));
+            else if (window == viewWindow && index == GwlStyle)
+                value = new IntPtr(value.ToInt32() | (int)(ClipChildren | ClipSiblings));
             // Preserve the bridge subclass when the engine replaces its native
             // WndProc after CreateWindowEx has returned.
             if (index == GwlWndProc && window == gameWindow && gameProcedure != IntPtr.Zero)
@@ -368,6 +493,8 @@ namespace Imp2Net
                 NativeMapRenderer.Log("Layout " + Layout);
                 mapNeedsRedraw = true;
                 if (viewWindow != IntPtr.Zero && viewWindow != gameWindow) SetWindowPos(viewWindow, IntPtr.Zero, 0, 0, width, height, NoZOrder);
+                RelayoutMenuEdits();
+                foreach (IntPtr prompt in openPrompts.ToArray()) CenterPrompt(prompt);
                 if (SizeChanged != null) SizeChanged(width, height);
                 if (viewWindow != IntPtr.Zero) InvalidateRect(viewWindow, IntPtr.Zero, false);
             }
@@ -425,6 +552,8 @@ namespace Imp2Net
                 }
                 ReleaseBacking(ref mapDc, ref mapBitmap, ref mapOldBitmap);
                 ReleaseBacking(ref frameDc,ref frameBitmap,ref frameOldBitmap);
+                ReleaseBacking(ref backgroundDc,ref backgroundBitmap,ref backgroundOldBitmap);
+                if(nativeCopyDc!=IntPtr.Zero){DeleteDC(nativeCopyDc);nativeCopyDc=IntPtr.Zero;}
                 mapDc = dc; mapBitmap = bitmap; mapOldBitmap = previous;
                 frameDc=nextFrameDc;frameBitmap=nextFrameBitmap;frameOldBitmap=nextFrameOld;
             }
@@ -443,8 +572,12 @@ namespace Imp2Net
             if(!resizing && Active && RenderMap!=null && (mapNeedsRedraw || mapReadyGeneration!=Layout.Generation))
             { mapNeedsRedraw=false;RenderMap(); }
         }
-        public static void EndMapDraw() { if (mapDepth > 0) --mapDepth; if (mapDepth == 0) RequestPresent(); }
-        static void RequestPresent()
+        public static void EndMapDraw(bool requestPresent = true)
+        {
+            if (mapDepth > 0) --mapDepth;
+            if (mapDepth == 0 && requestPresent) RequestPresent();
+        }
+        internal static void RequestPresent()
         {
             if(viewWindow==IntPtr.Zero || presentQueued) return;
             presentQueued=true;
@@ -460,20 +593,251 @@ namespace Imp2Net
         {
             EnsureBacking();
             int bitmapHeight = Marshal.ReadInt32(bitmapInfo, 8);
-            int sourceY = bitmapHeight > 0 ? bitmapHeight - sy - height : sy;
+            // StretchDIBits measures its source Y from the lower edge even for
+            // a top-down DIB. The callers use top-left bitmap coordinates.
+            int sourceY = Math.Abs(bitmapHeight) - sy - height;
             if (mapDc != IntPtr.Zero) StretchDIBits(mapDc, x, y, width, height, sx, sourceY, width, height, bits, bitmapInfo, 0, Srccopy);
             if (mapDepth == 0) RequestPresent();
         }
+        public static bool PresentNativeMapBitmap(IntPtr bitmap,int sx,int sy,int width,int height,int x,int y)
+        {
+            EnsureBacking();
+            if(!NativeBitmapCopy || bitmap==IntPtr.Zero || mapDc==IntPtr.Zero){bitmapFallbacks++;return false;}
+            if(nativeCopyDc==IntPtr.Zero)nativeCopyDc=CreateCompatibleDC(mapDc);
+            if(nativeCopyDc==IntPtr.Zero){bitmapFallbacks++;return false;}
+            // Borrow the native bitmap only during this copy. It can be selected
+            // into just one DC; the engine retains ownership and all its state.
+            IntPtr previous=SelectObject(nativeCopyDc,bitmap);
+            if(previous==IntPtr.Zero || previous==new IntPtr(-1)){bitmapFallbacks++;return false;}
+            bool copied;
+            try {copied=BitBlt(mapDc,x,y,width,height,nativeCopyDc,sx,sy,Srccopy);if(copied)copied=GdiFlush();}
+            finally {SelectObject(nativeCopyDc,previous);}
+            if(copied){bitmapCopies++;if(mapDepth==0)RequestPresent();}else bitmapFallbacks++;
+            return copied;
+        }
+        static byte[] ReadGamePicture(string gameDirectory, string resource, int pictureId, int width, int height, int depth)
+        {
+            string path = Path.Combine(gameDirectory ?? AppDomain.CurrentDomain.BaseDirectory, "Data", resource);
+            try { return ReadPicture(path, pictureId, width, height, depth); }
+            catch (IOException) { return null; }
+            catch (UnauthorizedAccessException) { return null; }
+        }
+        static byte[] ReadPicture(string path, int pictureId, int width, int height, int depth)
+        {
+            const int resourceMagic = 0x63727372, pictureType = 0x50494354;
+            const int headerSize = 16, entrySize = 16;
+            int paletteEntries = depth == 8 ? 256 : 0;
+            int pitch = ((width * depth + 31) / 32) * 4;
+            int pictureSize = DibHeaderSize + paletteEntries * 4 + pitch * height;
+            using (var stream = File.OpenRead(path))
+            using (var reader = new BinaryReader(stream))
+            {
+                // Version 3 stores the resource type, ID, offset and length in each directory entry.
+                if (stream.Length < headerSize || reader.ReadInt32() != resourceMagic || reader.ReadInt32() != 3) return null;
+                int directory = reader.ReadInt32(), count = reader.ReadInt32();
+                if (directory < headerSize || directory > stream.Length || count < 0 || count > (stream.Length - directory) / entrySize) return null;
+                stream.Position = directory;
+                for (int i = 0; i < count; i++)
+                {
+                    int type = reader.ReadInt32(), id = reader.ReadInt32();
+                    int offset = reader.ReadInt32(), length = reader.ReadInt32();
+                    if (type != pictureType || id != pictureId) continue;
+                    if (offset < directory + (long)count * entrySize || length != pictureSize || offset > stream.Length - length) return null;
+                    stream.Position = offset;
+                    byte[] picture = reader.ReadBytes(length);
+                    if (picture.Length != length || BitConverter.ToInt32(picture, 0) != DibHeaderSize ||
+                        BitConverter.ToInt32(picture, 4) != width || BitConverter.ToInt32(picture, 8) != height ||
+                        BitConverter.ToInt16(picture, 12) != 1 || BitConverter.ToInt16(picture, 14) != depth || BitConverter.ToInt32(picture, 16) != 0 ||
+                        (BitConverter.ToInt32(picture, 32) != 0 && BitConverter.ToInt32(picture, 32) != paletteEntries)) return null;
+                    return picture;
+                }
+            }
+            return null;
+        }
+        static bool DrawPictureRegion(IntPtr dc, byte[] picture, int pixelOffset, int pictureHeight, PixelRect region)
+        {
+            var pinned = GCHandle.Alloc(picture, GCHandleType.Pinned);
+            try
+            {
+                IntPtr info = pinned.AddrOfPinnedObject();
+                return StretchDIBits(dc, region.Left, region.Top, region.Width, region.Height,
+                    region.Left, pictureHeight - region.Bottom, region.Width, region.Height,
+                    IntPtr.Add(info, pixelOffset), info, 0, Srccopy) > 0;
+            }
+            finally { pinned.Free(); }
+        }
+
+        internal static bool EnsureMapFrameArt(string gameDirectory = null)
+        {
+            if (mapFrameArtLoadAttempted) return mapFrameArtDc != IntPtr.Zero;
+            EnsureBacking();
+            if (mapDc == IntPtr.Zero) return false;
+            mapFrameArtLoadAttempted = true;
+
+            // Load the source palette before the engine converts the artwork to its own surface format.
+            byte[] picture = ReadGamePicture(gameDirectory, "GWorld.rsrc", 808, MapFrameArtWidth, MapFrameArtHeight, 8);
+            if (picture == null || (BitConverter.ToUInt32(picture, DibHeaderSize + 253 * 4) & 0xffffff) != MapFrameTransparency)
+            {
+                NativeMapRenderer.Log("Using native map frame fallback: could not load picture 808 from Data/GWorld.rsrc.");
+                return false;
+            }
+
+            MakeBacking(mapDc, MapFrameArtWidth, MapFrameArtHeight, out mapFrameArtDc, out mapFrameArtBitmap, out mapFrameArtOldBitmap);
+            if (!DrawPictureRegion(mapFrameArtDc, picture, MapFramePixelOffset, MapFrameArtHeight, new PixelRect(0, 0, MapFrameArtWidth, MapFrameArtHeight)))
+            {
+                ReleaseBacking(ref mapFrameArtDc, ref mapFrameArtBitmap, ref mapFrameArtOldBitmap);
+                NativeMapRenderer.Log("Using native map frame fallback: could not render picture 808.");
+                return false;
+            }
+
+            RemoveMapFrameMatte(mapFrameArtDc);
+            ReleaseBacking(ref backgroundDc, ref backgroundBitmap, ref backgroundOldBitmap);
+            NativeMapRenderer.Log("Loaded scaled map frame from Data/GWorld.rsrc picture 808.");
+            return true;
+        }
+        static void ReleaseMapFrameArt()
+        {
+            ReleaseBacking(ref mapFrameArtDc, ref mapFrameArtBitmap, ref mapFrameArtOldBitmap);
+            mapFrameArtLoadAttempted = false;
+        }
+        static void RemoveMapFrameMatte(IntPtr dc)
+        {
+            // The original strip has a purple fringe next to its mask. Remove
+            // those edge pixels before magnifying them.
+            var matte = new List<Point>();
+            for (int y = 0; y < MapFrameArtHeight; y++)
+                for (int x = 0; x < MapFrameArtWidth; x++)
+                {
+                    if (GetPixel(dc, x, y) != 0x800080) continue;
+                    bool bordersMask = false;
+                    for (int dy = -1; dy <= 1 && !bordersMask; dy++)
+                        for (int dx = -1; dx <= 1 && !bordersMask; dx++)
+                            bordersMask = GetPixel(dc, x + dx, y + dy) == MapFrameTransparency;
+                    if (bordersMask) matte.Add(new Point { X = x, Y = y });
+                }
+            foreach (Point pixel in matte) SetPixelV(dc, pixel.X, pixel.Y, MapFrameTransparency);
+        }
+        internal static bool UsesLegacyMapFrame(HdLayout layout)
+        { return layout.Width == 800 && layout.Height == 600; }
+        static bool HasScaledMapFrame(HdLayout layout)
+        { return mapFrameArtDc != IntPtr.Zero && !UsesLegacyMapFrame(layout); }
+        static void DrawMapFrameArt(IntPtr dc, HdLayout layout)
+        {
+            PixelRect map = layout.Map;
+            int leftWidth = layout.Edge(10 + MapFrameStripWidth) - map.Left;
+            int rightWidth = layout.Edge(MapFrameStripWidth), right = map.Right - rightWidth;
+            int topEnd = layout.Edge(122), baseTop = layout.SidebarFooter.Top;
+            const int baseSource = HdLayout.SidebarBaseTop - 58;
+
+            DrawFramePiece(dc, map.Left, map.Top, leftWidth, topEnd - map.Top, 0, 0, MapFrameStripWidth, 64);
+            DrawFramePiece(dc, map.Left, topEnd, layout.Edge(11) - map.Left, baseTop - topEnd, 0, 64, 1, baseSource - 64);
+            DrawFramePiece(dc, map.Left, baseTop, leftWidth, map.Bottom - baseTop, 0, baseSource, MapFrameStripWidth, MapFrameArtHeight - baseSource);
+            // The right strip includes the original minimap and panel shelves.
+            // Keep each at its matching sidebar row, including after resize.
+            DrawFramePiece(dc, right, map.Top, rightWidth, layout.SidebarMain.Bottom - map.Top, MapFrameStripWidth, 0, MapFrameStripWidth, baseSource);
+            DrawFramePiece(dc, right, baseTop, rightWidth, map.Bottom - baseTop, MapFrameStripWidth, baseSource, MapFrameStripWidth, MapFrameArtHeight - baseSource);
+        }
+        static void DrawFramePiece(IntPtr dc, int x, int y, int width, int height, int sx, int sy, int sw, int sh)
+        {
+            if (!TransparentBlt(dc, x, y, width, height, mapFrameArtDc, sx, sy, sw, sh, MapFrameTransparency))
+                throw new System.ComponentModel.Win32Exception();
+        }
         static void Pane(IntPtr dc, PixelRect dest, int sx, int sy, int sw, int sh)
         { StretchBlt(dc,dest.Left,dest.Top,dest.Width,dest.Height,uiDc,sx,sy,sw,sh,Srccopy); }
-        // Repeat only a narrow, control-free strip of native background. Draw
-        // the complete control group over it afterward; never stretch a group
-        // to fill an unrelated aspect ratio or repeat interactive controls.
-        static void HorizontalBackground(IntPtr dc, int left, int right, int top, int height, int sourceY, int sourceHeight)
+        const int RailLeftCapEnd = 32, RailRightCapStart = 558, SidebarShaftTop = 328;
+        const int StatusRailTop = 31, StatusRailBottom = 51, StatusTileWidth = 56;
+        const int SidebarLeftShaftEnd = 608, SidebarRightShaftStart = 770;
+        const int SidebarTextureLeft = 609, SidebarTextureWidth = 56, SidebarTextureHeight = 46;
+        const uint ClothFallbackColor = 0x221600; // COLORREF for the dark blue cloth.
+        internal static void CaptureMapSkin(IntPtr dc, string gameDirectory = null)
         {
-            int step = Math.Max(1,Layout.Edge(8));
-            for (int x=left;x<right;x+=step)
-                StretchBlt(dc,x,top,Math.Min(step,right-x),height,uiDc,32,sourceY,8,sourceHeight,Srccopy);
+            MakeBacking(dc, 800, 600, out skinDc, out skinBitmap, out skinOldBitmap);
+            // The original backdrop has the full frame before the game paints labels and controls.
+            byte[] picture = ReadGamePicture(gameDirectory, "MapView.rsrc", 1031, 800, 600, 16);
+            if (picture != null && DrawPictureRegion(skinDc, picture, DibHeaderSize, 600, new PixelRect(0, 0, 800, 600))) return;
+
+            // Preserve the trim if the resource is unavailable and clear the cloth samples before tiling them.
+            BitBlt(skinDc, 0, 0, 800, 600, uiDc, 0, 0, Srccopy);
+            IntPtr brush = CreateSolidBrush(ClothFallbackColor);
+            try
+            {
+                FillSkinCloth(new Rect { Left = RailLeftCapEnd, Top = StatusRailTop, Right = RailLeftCapEnd + StatusTileWidth, Bottom = StatusRailBottom }, brush);
+                FillSkinCloth(new Rect { Left = SidebarTextureLeft, Top = SidebarShaftTop,
+                    Right = SidebarTextureLeft + SidebarTextureWidth, Bottom = SidebarShaftTop + SidebarTextureHeight }, brush);
+            }
+            finally { if (brush != IntPtr.Zero) DeleteObject(brush); }
+        }
+        static void FillSkinCloth(Rect bounds, IntPtr brush)
+        {
+            if (brush == IntPtr.Zero || FillRect(skinDc, ref bounds, brush) == 0)
+                PatBlt(skinDc, bounds.Left, bounds.Top, bounds.Right - bounds.Left, bounds.Bottom - bounds.Top, 0x42);
+        }
+        static void ReleaseMapSkin()
+        {
+            ReleaseBacking(ref skinDc, ref skinBitmap, ref skinOldBitmap);
+            ReleaseBacking(ref backgroundDc, ref backgroundBitmap, ref backgroundOldBitmap);
+        }
+        static void ClippedPane(IntPtr dc, PixelRect pane, int sx, int sy, int sw, int sh, PixelRect clip)
+        {
+            int saved = SaveDC(dc);
+            try
+            {
+                IntersectClipRect(dc, clip.Left, clip.Top, clip.Right, clip.Bottom);
+                Pane(dc, pane, sx, sy, sw, sh);
+            }
+            finally { RestoreDC(dc, saved); }
+        }
+        static void Skin(IntPtr dc, PixelRect bounds, int x, int y, int width, int height)
+        {
+            if (bounds.Width > 0 && bounds.Height > 0)
+                StretchBlt(dc, bounds.Left, bounds.Top, bounds.Width, bounds.Height, skinDc, x, y, width, height, Srccopy);
+        }
+        static void TileSkin(IntPtr dc, PixelRect area, int sx, int sy, int sw, int sh, int width, int height, int anchorX, int anchorY)
+        {
+            if (area.Width == 0 || area.Height == 0) return;
+            int firstX = area.Left - ((area.Left - anchorX) % width + width) % width;
+            int firstY = area.Top - ((area.Top - anchorY) % height + height) % height;
+            int saved = SaveDC(dc);
+            try
+            {
+                // Crop partial repeats at the edges so their texture pitch
+                // stays the same across the whole strip.
+                IntersectClipRect(dc, area.Left, area.Top, area.Right, area.Bottom);
+                for (int y = firstY; y < area.Bottom; y += height)
+                    for (int x = firstX; x < area.Right; x += width)
+                        StretchBlt(dc, x, y, width, height, skinDc, sx, sy, sw, sh, Srccopy);
+            }
+            finally { RestoreDC(dc, saved); }
+        }
+        static bool HasRailExtensions(HdLayout layout)
+        { return layout.Top.Left > 0 && layout.Top.Right < layout.Map.Right; }
+        static void DrawLiveRails(IntPtr dc, HdLayout layout)
+        {
+            PixelRect top = layout.Top, bottom = layout.Bottom;
+            if (!HasRailExtensions(layout))
+            {
+                Pane(dc, top, 0, 0, 586, 58);
+                Pane(dc, bottom, 0, 570, 586, 30);
+                return;
+            }
+            // Keep status text and the ribbon in their native control panes.
+            // Edge ornaments and the full-width top molding are in the skin.
+            ClippedPane(dc, top, 0, 0, 586, 58, new PixelRect(top.Left + layout.Edge(RailLeftCapEnd), layout.Edge(StatusRailTop),
+                top.Left + layout.Edge(RailRightCapStart), layout.Edge(StatusRailBottom)));
+            ClippedPane(dc, bottom, 0, 570, 586, 30, new PixelRect(bottom.Left + layout.Edge(112), bottom.Top,
+                bottom.Left + layout.Edge(480), bottom.Bottom));
+        }
+        static void DrawRailBand(IntPtr dc, HdLayout layout, int top, int bottom, int sx, int sy, int sw, int sh)
+        {
+            TileSkin(dc, new PixelRect(0, top, layout.Map.Right, bottom), sx, sy, sw, sh,
+                layout.Edge(sw), bottom - top, layout.Top.Left + layout.Edge(sx), top);
+        }
+        static void DrawRailCaps(IntPtr dc, HdLayout layout, int top, int bottom, int sy, int sh)
+        {
+            int left = layout.Edge(RailLeftCapEnd), right = layout.Map.Right;
+            int rightWidth = layout.Edge(586) - layout.Edge(RailRightCapStart);
+            Skin(dc, new PixelRect(0, top, left, bottom), 0, sy, RailLeftCapEnd, sh);
+            Skin(dc, new PixelRect(right - rightWidth, top, right, bottom), RailRightCapStart, sy, 586 - RailRightCapStart, sh);
         }
         static bool CaptureBitBlt(IntPtr dest, int x, int y, int w, int h, IntPtr source, int sx, int sy, uint rop)
         {
@@ -523,7 +887,13 @@ namespace Imp2Net
                 if (dc == IntPtr.Zero) return;
                 EnsureMapFrame();
                 if(Active && mapReadyGeneration!=Layout.Generation) return;
-                if(!Active) ReleaseBacking(ref skinDc,ref skinBitmap,ref skinOldBitmap);
+                if (Active && RenderMapAnimations != null) RenderMapAnimations();
+                if (!Active)
+                {
+                    ReleaseMapSkin();
+                    // The native overview can move the camera while the HD detail pane is parked.
+                    mapNeedsRedraw = true;
+                }
                 PresentFrame(dc,Active);
             }
             finally { if (dc != IntPtr.Zero) ReleaseDC(viewWindow, dc); presenting = false;
@@ -537,8 +907,30 @@ namespace Imp2Net
         {
             if(frameDc==IntPtr.Zero) return;
             ComposeFrame(frameDc,active);
-            if(!BitBlt(destination,0,0,ClientWidth,ClientHeight,frameDc,0,0,Srccopy))
-                throw new System.ComponentModel.Win32Exception();
+            int saved = openPrompts.Count != 0 || (!active && menuEdits.Count != 0) ? SaveDC(destination) : 0;
+            try
+            {
+                if (saved != 0)
+                {
+                    foreach (IntPtr prompt in openPrompts) ExcludeOverlay(destination, prompt);
+                    if (!active) foreach (IntPtr edit in menuEdits.Keys) ExcludeOverlay(destination, edit);
+                }
+                if(!BitBlt(destination,0,0,ClientWidth,ClientHeight,frameDc,0,0,Srccopy))
+                    throw new System.ComponentModel.Win32Exception();
+            }
+            finally { if (saved != 0) RestoreDC(destination, saved); }
+        }
+        static void ExcludeOverlay(IntPtr destination, IntPtr window)
+        {
+            // The prompt or EDIT may be attached to the frame or the view.
+            // Its actual bounds always convert into the view's physical pixels.
+            if ((GetWindowLongA(window, GwlStyle).ToInt32() & Visible) == 0) return;
+            Rect bounds;
+            if (!GetWindowRect(window, out bounds)) return;
+            Point origin = new Point { X = bounds.Left, Y = bounds.Top };
+            Point end = new Point { X = bounds.Right, Y = bounds.Bottom };
+            if (ScreenToClient(viewWindow, ref origin) && ScreenToClient(viewWindow, ref end))
+                ExcludeClipRect(destination, origin.X, origin.Y, end.X, end.Y);
         }
         // Kept separate from GetDC/ReleaseDC so the real GDI compositor can be
         // checked against synthetic source pixels without starting the game.
@@ -550,43 +942,24 @@ namespace Imp2Net
                     SelectClipRgn(dc, IntPtr.Zero);
                     if (active)
                     {
-                        if(skinDc==IntPtr.Zero) {
-                            MakeBacking(dc,800,600,out skinDc,out skinBitmap,out skinOldBitmap);
-                            BitBlt(skinDc,0,0,800,600,uiDc,0,0,Srccopy);
-                        }
+                        if (skinDc == IntPtr.Zero) CaptureMapSkin(dc);
                         HdLayout layout = Layout;
                         PixelRect map = layout.Map;
+                        if(backgroundDc==IntPtr.Zero) {
+                            MakeBacking(dc,ClientWidth,ClientHeight,out backgroundDc,out backgroundBitmap,out backgroundOldBitmap);
+                            DrawStaticBackground(backgroundDc,layout);
+                        }
                         // The map backing retains the native screen origin;
                         // placement translates it, never scales the terrain.
                         BitBlt(dc,map.Left,map.Top,map.Width,map.Height,mapDc,10,58,Srccopy);
                         SetStretchBltMode(dc,3); // COLORONCOLOR: deterministic bitmap UI scaling
-                        HorizontalBackground(dc,0,map.Right,0,map.Top,0,58);
-                        HorizontalBackground(dc,0,map.Right,map.Bottom,ClientHeight-map.Bottom,570,30);
-                        Pane(dc,layout.Top,0,0,586,58);
-                        Pane(dc,layout.Bottom,0,570,586,30);
-                        for (int y=map.Top;y<map.Bottom;y+=layout.Edge(512))
-                            StretchBlt(dc,0,y,map.Left,Math.Min(layout.Edge(512),map.Bottom-y),uiDc,0,58,10,
-                                Math.Min(512,(int)Math.Ceiling((map.Bottom-y)/layout.Scale)),Srccopy);
-                        // The first map may already have a selected unit. Its
-                        // y=400 strip contains labels/icons, so it cannot serve
-                        // as a background. Repeat only the small empty texture
-                        // left of the portrait, with separate stone side strips.
-                        int textureStep=Math.Max(1,layout.Edge(16));
-                        for(int y=0;y<ClientHeight;y+=textureStep) {
-                            int stripHeight=Math.Min(textureStep,ClientHeight-y);
-                            for(int x=map.Right;x<ClientWidth;x+=textureStep)
-                                StretchBlt(dc,x,y,Math.Min(textureStep,ClientWidth-x),stripHeight,skinDc,612,334,16,16,Srccopy);
-                            StretchBlt(dc,map.Right,y,layout.Edge(20),stripHeight,skinDc,586,350,20,16,Srccopy);
-                            StretchBlt(dc,ClientWidth-layout.Edge(32),y,layout.Edge(32),stripHeight,skinDc,768,350,32,16,Srccopy);
-                        }
-                        // The complete column includes unit information below
-                        // y=540. Preserve that center content at the same scale;
-                        // only the help/end-turn feet belong at the bottom.
-                        Pane(dc,layout.SidebarMain,586,0,214,540);
-                        Pane(dc,layout.SidebarDataFoot,620,540,144,52);
-                        Pane(dc,layout.SidebarLeftFoot,586,540,34,60);
-                        Pane(dc,layout.SidebarRightFoot,764,540,36,60);
-                        Pane(dc,layout.SidebarBottomBorder,620,592,144,8);
+                        if (HasScaledMapFrame(layout)) DrawMapFrameArt(dc, layout);
+                        BitBlt(dc,0,0,map.Right,map.Top,backgroundDc,0,0,Srccopy);
+                        BitBlt(dc,0,map.Bottom,map.Right,ClientHeight-map.Bottom,backgroundDc,0,map.Bottom,Srccopy);
+                        BitBlt(dc,0,map.Top,map.Left,map.Height,backgroundDc,0,map.Top,Srccopy);
+                        BitBlt(dc,map.Right,0,ClientWidth-map.Right,ClientHeight,backgroundDc,map.Right,0,Srccopy);
+                        DrawLiveRails(dc, layout);
+                        DrawLiveSidebar(dc, layout);
                     }
                     else
                     {
@@ -596,6 +969,99 @@ namespace Imp2Net
                     }
                 }
                 finally { RestoreDC(dc, saved); }
+        }
+        static void DrawStaticBackground(IntPtr dc,HdLayout layout)
+        {
+            PixelRect map = layout.Map;
+            SetStretchBltMode(dc, 3);
+            int statusTop = layout.Edge(StatusRailTop), statusBottom = layout.Edge(StatusRailBottom);
+            DrawRailBand(dc, layout, 0, statusTop, 150, 0, 50, StatusRailTop);
+            DrawRailBand(dc, layout, statusTop, statusBottom, RailLeftCapEnd, StatusRailTop, StatusTileWidth, StatusRailBottom - StatusRailTop);
+            DrawRailBand(dc, layout, statusBottom, map.Top, RailLeftCapEnd, StatusRailBottom, 50, 58 - StatusRailBottom);
+            DrawRailBand(dc, layout, map.Bottom, layout.Height, 64, 570, 50, 30);
+            if (HasRailExtensions(layout))
+            {
+                DrawRailCaps(dc, layout, statusTop, statusBottom, StatusRailTop, StatusRailBottom - StatusRailTop);
+                DrawRailCaps(dc, layout, map.Bottom, layout.Height, 570, 30);
+            }
+
+            // Match the cap heights on both sides of the map seam.
+            bool scaledFrame = HasScaledMapFrame(layout);
+            int topEnd = scaledFrame ? layout.Edge(122) : map.Top + 64;
+            int baseTop = scaledFrame ? layout.SidebarFooter.Top : map.Bottom - 60;
+            Skin(dc, new PixelRect(0, map.Top, map.Left, topEnd), 0, 58, 10, 64);
+            // Sample below the unit sprite that can appear at the left of a
+            // captured UI backing when a unit is selected on the first frame.
+            int shaftSourceTop = map.Height == 512 ? 122 : 256;
+            Skin(dc, new PixelRect(0, topEnd, map.Left, baseTop), 0, shaftSourceTop, 10, 510 - shaftSourceTop);
+            Skin(dc, new PixelRect(0, baseTop, map.Left, map.Bottom), 0, 510, 10, 60);
+
+            int shaftTop = layout.Edge(SidebarShaftTop), shaftBottom = layout.SidebarFooter.Top;
+            int leftShaftEnd = map.Right + layout.Edge(SidebarLeftShaftEnd - 586);
+            int rightShaftStart = map.Right + layout.Edge(SidebarRightShaftStart - 586);
+            // Keep the native textile pitch through the extended sidebar.
+            TileSkin(dc, new PixelRect(map.Right, shaftTop, layout.Width, layout.SidebarBottomBorder.Top),
+                SidebarTextureLeft, SidebarShaftTop, SidebarTextureWidth, SidebarTextureHeight,
+                layout.Edge(SidebarTextureWidth), layout.Edge(SidebarTextureHeight), map.Right + layout.Edge(SidebarTextureLeft - 586), shaftTop);
+            int shaftHeight = HdLayout.SidebarBaseTop - SidebarShaftTop;
+            Skin(dc, new PixelRect(map.Right, shaftTop, leftShaftEnd, shaftBottom), 586, SidebarShaftTop, SidebarLeftShaftEnd - 586, shaftHeight);
+            Skin(dc, new PixelRect(rightShaftStart, shaftTop, layout.Width, shaftBottom), SidebarRightShaftStart, SidebarShaftTop, 800 - SidebarRightShaftStart, shaftHeight);
+        }
+        static void DrawLiveSidebar(IntPtr dc, HdLayout layout)
+        {
+            const int baseTop = HdLayout.SidebarBaseTop, leftBaseEnd = HdLayout.SidebarLeftBaseEnd, rightBaseStart = HdLayout.SidebarRightBaseStart;
+            PixelRect main = layout.SidebarMain;
+            int shaftTop = layout.Edge(SidebarShaftTop);
+            // Only the lower stone shafts are stretched. Contents continue
+            // using the same proportional mapping as their hit regions.
+            ClippedPane(dc, main, 586, 0, 214, baseTop, new PixelRect(main.Left, 0, main.Right, shaftTop));
+            ClippedPane(dc, main, 586, 0, 214, baseTop, new PixelRect(main.Left + layout.Edge(SidebarLeftShaftEnd - 586), shaftTop,
+                main.Left + layout.Edge(SidebarRightShaftStart - 586), main.Bottom));
+            DrawSidebarDataFoot(dc, layout);
+            Pane(dc, layout.SidebarLeftFoot, 586, baseTop, leftBaseEnd - 586, 600 - baseTop);
+            Pane(dc, layout.SidebarRightFoot, rightBaseStart, baseTop, 800 - rightBaseStart, 600 - baseTop);
+            Pane(dc, layout.SidebarBottomBorder, leftBaseEnd, 592, rightBaseStart - leftBaseEnd, 8);
+        }
+        const int SidebarMoldingTop = 527, SidebarMoldingBottom = 533;
+        static PixelRect SidebarMoldingBounds(PixelRect pane, int sourceHeight, int left, int right)
+        {
+            const int sourceLeft = HdLayout.SidebarLeftBaseEnd;
+            const int sourceWidth = HdLayout.SidebarRightBaseStart - sourceLeft;
+            const int sourceTop = HdLayout.SidebarBaseTop;
+            return new PixelRect(
+                pane.Left + ((left - sourceLeft) * pane.Width + sourceWidth / 2) / sourceWidth,
+                pane.Top + ((SidebarMoldingTop - sourceTop) * pane.Height + sourceHeight / 2) / sourceHeight,
+                pane.Left + ((right - sourceLeft) * pane.Width + sourceWidth / 2) / sourceWidth,
+                pane.Top + ((SidebarMoldingBottom - sourceTop) * pane.Height + sourceHeight / 2) / sourceHeight);
+        }
+        static void DrawSidebarDataFoot(IntPtr dc, HdLayout layout)
+        {
+            const int left = HdLayout.SidebarLeftBaseEnd, right = HdLayout.SidebarRightBaseStart;
+            const int top = HdLayout.SidebarBaseTop, dataHeight = 592 - top, footerHeight = 600 - top;
+            const int leftMoldingEnd = 622, rightMoldingStart = 754;
+            PixelRect data = layout.SidebarDataFoot;
+            if (data.Top == layout.SidebarFooter.Top)
+            {
+                Pane(dc, data, left, top, right - left, dataHeight);
+                return;
+            }
+
+            // Both bases overhang the lower live pane at the height of their molding.
+            // Carry those narrow strips down with the bases when the layout separates them.
+            PixelRect leftCut = SidebarMoldingBounds(data, dataHeight, left, leftMoldingEnd);
+            PixelRect rightCut = SidebarMoldingBounds(data, dataHeight, rightMoldingStart, right);
+            int saved = SaveDC(dc);
+            try
+            {
+                ExcludeClipRect(dc, leftCut.Left, leftCut.Top, leftCut.Right, leftCut.Bottom);
+                ExcludeClipRect(dc, rightCut.Left, rightCut.Top, rightCut.Right, rightCut.Bottom);
+                Pane(dc, data, left, top, right - left, dataHeight);
+            }
+            finally { RestoreDC(dc, saved); }
+
+            var footer = new PixelRect(data.Left, layout.SidebarFooter.Top, data.Right, layout.Height);
+            ClippedPane(dc, footer, left, top, right - left, footerHeight, SidebarMoldingBounds(footer, footerHeight, left, leftMoldingEnd));
+            ClippedPane(dc, footer, left, top, right - left, footerHeight, SidebarMoldingBounds(footer, footerHeight, rightMoldingStart, right));
         }
         public static Point PhysicalToLogical(Point p, bool map)
         {
@@ -619,10 +1085,17 @@ namespace Imp2Net
             bool result = ScreenToClient(window, ref point);
             if (result && window == viewWindow)
             {
-                Point? proxy = MapCursorToProxy != null ? MapCursorToProxy(point.X, point.Y) : null;
-                point = proxy.HasValue ? proxy.Value : PhysicalToLogical(point, Active);
+                point=CursorToLogical(point,Active);
             }
             return result;
+        }
+        internal static Point CursorToLogical(Point point,bool map)
+        {
+            // Native sliders and scroll controls poll ScreenToClient while a
+            // button handler blocks. A hidden map must not supply its proxy to
+            // transport, production, trade or research tracking loops.
+            Point? proxy=map && MapCursorToProxy!=null ? MapCursorToProxy(point.X,point.Y) : null;
+            return proxy.HasValue ? proxy.Value : PhysicalToLogical(point,map);
         }
         public static Point GetPhysicalCursor()
         {
@@ -638,6 +1111,7 @@ namespace Imp2Net
         }
         static IntPtr ViewProcedure(IntPtr window, uint message, IntPtr wp, IntPtr lp)
         {
+            TrackChildDestruction(message, wp, lp);
             if(message==PresentMessage) { presentQueued=false; Present(); return IntPtr.Zero; }
             if(HandleHotkey(message,wp,lp)) return IntPtr.Zero;
             if (message >= 0x200 && message <= 0x209)
@@ -679,9 +1153,9 @@ namespace Imp2Net
             double[] times=presentTimes.ToArray();Array.Sort(times);
             using(var process=System.Diagnostics.Process.GetCurrentProcess())
                 File.WriteAllText(prefix+"-geometry.txt",Layout+Environment.NewLine+NativeMapRenderer.Diagnostics()+Environment.NewLine+
-                    String.Format(CultureInfo.InvariantCulture,"generation={0}, dpiScale={1:F3}, presentSamples={2}, presentP50Ms={3:F3}, presentP95Ms={4:F3}, privateBytes={5}, workingSetBytes={6}, gdiHandles={7}",
+                    String.Format(CultureInfo.InvariantCulture,"generation={0}, dpiScale={1:F3}, presentSamples={2}, presentP50Ms={3:F3}, presentP95Ms={4:F3}, privateBytes={5}, workingSetBytes={6}, gdiHandles={7}, nativeBitmapCopies={8}, nativeBitmapFallbacks={9}",
                         Layout.Generation,dpiScale,times.Length,times.Length==0?0:times[(times.Length-1)/2],times.Length==0?0:times[(int)((times.Length-1)*.95)],
-                        process.PrivateMemorySize64,process.WorkingSet64,GetGuiResources(process.Handle,0)));
+                        process.PrivateMemorySize64,process.WorkingSet64,GetGuiResources(process.Handle,0),bitmapCopies,bitmapFallbacks));
             NativeMapRenderer.Log("Captured diagnostics: "+prefix);
         }
         [DllImport("user32.dll")] static extern uint GetGuiResources(IntPtr process,uint flags);
@@ -692,6 +1166,7 @@ namespace Imp2Net
         }
         static IntPtr GameProcedure(IntPtr window, uint message, IntPtr wp, IntPtr lp)
         {
+            TrackChildDestruction(message, wp, lp);
             if(HandleHotkey(message,wp,lp)) return IntPtr.Zero;
             WindowPosition incoming = new WindowPosition();
             bool preservePosition = message == 0x46 && lp != IntPtr.Zero;
@@ -715,9 +1190,11 @@ namespace Imp2Net
             if (preservePosition) Marshal.StructureToPtr(incoming, lp, false);
             if (message == 0x82)
             {
+                menuEdits.Clear();
                 ReleaseBacking(ref mapDc, ref mapBitmap, ref mapOldBitmap);
                 ReleaseBacking(ref uiDc, ref uiBitmap, ref uiOldBitmap);
-                ReleaseBacking(ref skinDc,ref skinBitmap,ref skinOldBitmap);
+                ReleaseMapSkin();
+                ReleaseMapFrameArt();
                 ReleaseBacking(ref frameDc,ref frameBitmap,ref frameOldBitmap);
                 viewWindow = gameWindow = IntPtr.Zero;
                 viewProcedure = gameProcedure = IntPtr.Zero;
@@ -731,7 +1208,7 @@ namespace Imp2Net
             if(key==0x78) { CaptureDiagnostics();return true; } // F9
             if(key!=0x77 && key!=0x7a) return false;
             if(key==0x77) ReadConfiguration(); else borderless=!borderless; // F8 / F11
-            SetWindowLongA(gameWindow,GwlStyle,new IntPtr(unchecked((int)(GameStyle|Visible|0x02000000))));
+            SetWindowLongA(gameWindow,GwlStyle,new IntPtr(unchecked((int)(GameStyle|Visible|ClipChildren))));
             int x,y,w,h;ComputeCenteredFrame(GameStyle,false,0,out x,out y,out w,out h);
             SetWindowPos(gameWindow,IntPtr.Zero,x,y,w,h,NoZOrder|FrameChanged|0x40);
             ResizeFromWindow(true);
