@@ -16,6 +16,7 @@ Updated November 20, 2026. This is an **opt-in implementation under gameplay val
 - Pointer decoding preserves the native fixed camera-origin point at `0x75C010`, even when native scrolling occurs inside a mouse dispatch. Replacing this internal origin with the pointer causes camera jumps; pointer-driven tile selection still uses physical map coordinates.
 - The minimap viewport marker derives width and height independently from the actual visible map pixels, at the native bitmap's two pixels per 64-pixel terrain pitch. It follows the camera and minimap bitmap origin, rounds each span to the nearest minimap pixel, and refreshes after layout changes. Minimap drawing acquires the live minimap even when the native size setter has not run. Native click/drag geometry receives the corresponding covered tile counts; inactive/non-map drawing keeps the original marker path.
 - Full-screen management pages fit their native 800x600 canvas to the available window independently of the map sidebar scale. At 1280x900, transport, production, trade and research now use a centered 1200x900 canvas instead of 957x718. Text and controls grow together without cropping or changing the original aspect ratio. Native cursor-polling controls use this canvas's inverse coordinates while the map is hidden, rather than receiving a stale map proxy.
+- Live interface glyphs on the scaled canvas are drawn at the pane's output resolution with the original fonts and grayscale antialiasing. The compositor checks each original glyph region against the published pixels before replacing it, so overwritten labels and later artwork are preserved. This covers the status rail, unit panes, management pages, and in-game menus. Native menu edit controls scale their fonts with their bounds. Separate help and prompt windows use grayscale rendering at their own native dimensions. Lettering baked into artwork and movies remains bitmap artwork.
 - The magnifying glass switches between the fitted native ocean overview and the expanded detail map. The HD compositor and input routing recognize when the game has parked the detail pane offscreen and redraw it when it returns.
 - Coalesced presentation, resize/DPI layout generations, windowed/borderless modes, configuration reload and diagnostic captures. A new layout is redrawn before its map is presented or used for map input.
 - The entire composed frame is assembled in a separate GDI bitmap and published with one BitBlt. Sidebar filler, controls and menu clears never draw directly to the visible destination. Background-erase messages no longer publish a frame from inside an unfinished native paint; presentation also waits until map-drawing scopes finish. The extra frame backing is replaced on resize and released on shutdown.
@@ -23,7 +24,7 @@ Updated November 20, 2026. This is an **opt-in implementation under gameplay val
 - Edge scrolling suppresses blocked north/south requests at the actual camera limits. The native setter otherwise invalidates the entire map even when the camera cannot move. Horizontal movement at a corner remains available.
 - Exact executable digest checks, native signatures, startup rollback, protected code writes, instruction-cache flushing, and executable trampolines with tracked rollback allocations.
 
-Bitmap UI scaling preserves the original artwork; it does not replace the game's fonts or assets with new high-resolution artwork. Map labels currently retain native rendering. Full map draws remain the correctness path. The optimized bitmap transfer and measured 4K scrolling timings are documented below.
+The bitmap UI scales the original artwork and interface text together. The map uses the game's original fonts at larger sizes as the window grows, with lighter cyan sea names. The native renderer measures and centers labels at their selected font size. Full map draws remain the correctness path. The optimized bitmap transfer and measured 4K scrolling timings are documented below.
 
 ## Build and use
 
@@ -49,6 +50,7 @@ Add this section to the copied installation's `dplayx.ini`:
 WindowWidth=1920
 WindowHeight=1080
 UiScale=1
+MapTextScale=0
 SidebarFraction=0.20
 EdgeScrollMargin=128
 NativeBitmapCopy=1
@@ -56,6 +58,8 @@ Borderless=0
 ```
 
 `WindowWidth/Height` are requested client pixels, limited to 800x600 through 3840x2160 and the monitor's available window area. Borderless mode uses the selected window's monitor at its current resolution, up to those limits; it does not change desktop display settings. At ultrawide aspect ratios, the sidebar can occupy less than 20% so the complete column fits vertically. `UiScale` is an accessibility multiplier, not map zoom. Invalid numeric values are ignored or bounded.
+
+`MapTextScale=0` automatically raises map label sizes from 100% at an 800-pixel-wide client to 125% at 1920 pixels and above. Use a value from `1` to `1.5` for a fixed scale. `1` selects the original sizes and colors. Press F8 to reload the graphics settings.
 
 `EdgeScrollMargin` is the activation distance in physical map pixels (default 128, bounded to 8-128 and at most one quarter of the smaller map dimension). Reduce it for a narrower activation band. F8 reloads this setting; it does not extend scrolling over the UI controls.
 

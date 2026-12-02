@@ -21,7 +21,9 @@ try {
     Run-Test 'TestNativeMapInput' @('src\NativeMapInput.cs','tests\TestNativeMapInput.cs')
     Run-Test 'TestNativeMapEdges' @('src\NativeMapInput.cs','tests\TestNativeMapEdges.cs') @((Join-Path $repo 'ImpII.exe'))
     Run-Test 'TestNativeMapProjection' @('src\MapViewportGeometry.cs','src\HdLayout.cs','src\NativeMapCache.cs','src\NativeMapInput.cs',
-        'src\NativeMapRenderer.cs','src\WindowedMapBridge.cs','tests\TestNativeMapProjection.cs') @((Join-Path $repo 'ImpII.exe'))
+        'src\NativeMapRenderer.cs','src\UiTextRenderer.cs','src\WindowedMapBridge.cs','tests\TestNativeMapProjection.cs') @((Join-Path $repo 'ImpII.exe'))
+    Run-Test 'TestBuilderResourceCycle' @('src\MapViewportGeometry.cs','src\HdLayout.cs','src\NativeMapCache.cs','src\NativeMapInput.cs',
+        'src\NativeMapRenderer.cs','src\UiTextRenderer.cs','src\WindowedMapBridge.cs','src\BuilderResourceCycle.cs','tests\TestBuilderResourceCycle.cs')
     & node (Join-Path $repo 'tests\TestRenderingProbe.js')
     if($LASTEXITCODE -ne 0){throw 'Rendering probe fixtures failed'}
     & node --check (Join-Path $repo 'src\graphics\observe-rendering.js')
@@ -32,7 +34,7 @@ try {
     if ((Test-Path -LiteralPath (Join-Path $localGame 'Data\GWorld.rsrc') -PathType Leaf) -and
         (Test-Path -LiteralPath (Join-Path $localGame 'Data\MapView.rsrc') -PathType Leaf)) { $artTestArgs = @($localGame) }
     Run-Test 'TestWindowedMapBridge' @('src\MapViewportGeometry.cs','src\HdLayout.cs','src\NativeMapCache.cs','src\NativeMapInput.cs',
-        'src\NativeMapRenderer.cs','src\WindowedMapBridge.cs','tests\TestWindowedMapBridge.cs') $artTestArgs
+        'src\NativeMapRenderer.cs','src\UiTextRenderer.cs','src\WindowedMapBridge.cs','tests\TestWindowedMapBridge.cs') $artTestArgs
     if(-not $SkipMultiplayer) {
         Run-Test 'TestMultiplayer' @('tests\TestMultiplayer.cs') @((Join-Path $repo 'obj\windowed-map\dplayx.dll'))
     }

@@ -40,6 +40,7 @@ namespace Imp2Net
         [ThreadStatic] static int mapDepth;
         static int requestedWidth = 1280, requestedHeight = 900;
         static double requestedUiScale = 1, sidebarFraction = .20, dpiScale = 1;
+        static double requestedMapTextScale;
         static bool borderless;
         static uint GameStyle { get { return borderless ? 0x80000000 : WindowStyle; } }
         static long geometryGeneration;
@@ -52,6 +53,7 @@ namespace Imp2Net
         static readonly Stack<IntPtr> openPrompts = new Stack<IntPtr>();
         public static int ClientWidth { get; private set; }
         public static int ClientHeight { get; private set; }
+        internal static double MapTextScale { get { return ResolveMapTextScale(ClientWidth, requestedMapTextScale); } }
         public static IntPtr ViewWindow { get { return viewWindow; } }
         public static bool IsEnabled { get { return initialized; } }
         public static bool InsideMapDraw { get { return mapDepth > 0; } }
@@ -185,7 +187,7 @@ namespace Imp2Net
                 if (Marshal.ReadByte(new IntPtr(0x55d070), i) != signature[i])
                     throw new InvalidOperationException("Unsupported map renderer signature.");
             NativePatch.RequireCall(0x49b645, 0x6abc49);
-            foreach (string name in new string[] { "CreateWindowExA", "SetWindowPos", "MoveWindow", "DeferWindowPos", "GetClientRect", "ScreenToClient", "ClientToScreen", "FillRect", "FrameRect", "SetWindowLongA", "ShowWindow", "SetWindowPlacement" }) ImportSlot("USER32.dll", name);
+            foreach (string name in new string[] { "CreateWindowExA", "SetWindowPos", "MoveWindow", "DeferWindowPos", "GetClientRect", "ScreenToClient", "ClientToScreen", "FillRect", "FrameRect", "SetWindowLongA", "ShowWindow", "SetWindowPlacement", "DrawTextA" }) ImportSlot("USER32.dll", name);
             foreach (string name in new string[] { "BitBlt", "StretchDIBits", "Rectangle", "Polyline", "LineTo", "MoveToEx" }) ImportSlot("GDI32.dll", name);
         }
         static void InstallHooks()
@@ -208,10 +210,12 @@ namespace Imp2Net
                 Install("GDI32.dll", "Polyline", new PolylineDelegate(CapturePolyline));
                 Install("GDI32.dll", "LineTo", new LineDelegate(CaptureLine));
                 Install("GDI32.dll", "MoveToEx", new MoveToDelegate(CaptureMove));
+                Install("USER32.dll", "DrawTextA", new UiTextRenderer.DrawTextHook(UiTextRenderer.Capture));
         }
 
         static void ReadConfiguration()
         {
+            requestedMapTextScale = 0;
             string path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "dplayx.ini");
             if (!File.Exists(path)) return;
             bool graphics = false;
@@ -226,11 +230,19 @@ namespace Imp2Net
                 if (pair[0].Trim().Equals("WindowWidth", StringComparison.OrdinalIgnoreCase)) requestedWidth = (int)Math.Max(800, Math.Min(3840, value));
                 if (pair[0].Trim().Equals("WindowHeight", StringComparison.OrdinalIgnoreCase)) requestedHeight = (int)Math.Max(600, Math.Min(2160, value));
                 if (pair[0].Trim().Equals("UiScale", StringComparison.OrdinalIgnoreCase)) requestedUiScale = Math.Max(.5, Math.Min(4,value));
+                if (pair[0].Trim().Equals("MapTextScale", StringComparison.OrdinalIgnoreCase)) requestedMapTextScale = value;
                 if (pair[0].Trim().Equals("SidebarFraction", StringComparison.OrdinalIgnoreCase)) sidebarFraction = Math.Max(.12, Math.Min(.4,value));
                 if (pair[0].Trim().Equals("EdgeScrollMargin", StringComparison.OrdinalIgnoreCase)) NativeMapInput.SetEdgeScrollMargin((int)Math.Max(8,Math.Min(128,value)));
                 if (pair[0].Trim().Equals("Borderless", StringComparison.OrdinalIgnoreCase)) borderless = value!=0;
                 if (pair[0].Trim().Equals("NativeBitmapCopy", StringComparison.OrdinalIgnoreCase)) NativeBitmapCopy=value!=0;
             }
+        }
+
+        internal static double ResolveMapTextScale(int clientWidth, double requestedScale)
+        {
+            if (requestedScale > 0) return Math.Max(1, Math.Min(1.5, requestedScale));
+            double progress = Math.Max(0, Math.Min(1, (clientWidth - 800) / 1120.0));
+            return 1 + .25 * progress;
         }
 
         // Find by PE import name, rather than trusting an address from another
@@ -328,7 +340,11 @@ namespace Imp2Net
             }
             IntPtr window = CreateWindowExA(ex, cls, title, style, x, y, w, h, parent, menu, instance, param);
             if (window == IntPtr.Zero) return window;
-            if (menuEdit) menuEdits.Add(window, logical);
+            if (menuEdit)
+            {
+                menuEdits.Add(window, logical);
+                UiTextRenderer.ResizeEditFont(window, Layout.Menu.Width / 800.0);
+            }
             if (game) { gameWindow = window; ConfigureGame(); }
             if (view)
             {
@@ -426,6 +442,7 @@ namespace Imp2Net
                 int x, y, width, height;
                 MapMenuEdit(logical, out x, out y, out width, out height);
                 SetWindowPos(window, IntPtr.Zero, x, y, width, height, NoZOrder | NoActivate);
+                if (menuEdits.ContainsKey(window)) UiTextRenderer.ResizeEditFont(window, Layout.Menu.Width / 800.0);
             }
         }
         static void TrackChildDestruction(uint message, IntPtr wp, IntPtr lp)
@@ -743,7 +760,12 @@ namespace Imp2Net
                 throw new System.ComponentModel.Win32Exception();
         }
         static void Pane(IntPtr dc, PixelRect dest, int sx, int sy, int sw, int sh)
-        { StretchBlt(dc,dest.Left,dest.Top,dest.Width,dest.Height,uiDc,sx,sy,sw,sh,Srccopy); }
+        {
+            IntPtr source = dest.Width > sw && dest.Height > sh ? UiTextRenderer.Prepare(uiDc) : uiDc;
+            StretchBlt(dc, dest.Left, dest.Top, dest.Width, dest.Height, source, sx, sy, sw, sh, Srccopy);
+            if (source != uiDc && !UiTextRenderer.Draw(dc, dest, sx, sy, sw, sh))
+                StretchBlt(dc, dest.Left, dest.Top, dest.Width, dest.Height, uiDc, sx, sy, sw, sh, Srccopy);
+        }
         const int RailLeftCapEnd = 32, RailRightCapStart = 558, SidebarShaftTop = 328;
         const int StatusRailTop = 31, StatusRailBottom = 51, StatusTileWidth = 56;
         const int SidebarLeftShaftEnd = 608, SidebarRightShaftStart = 770;
@@ -843,14 +865,14 @@ namespace Imp2Net
         {
             bool screen = IsScreen(dest);
             bool result = BitBlt(Target(dest), x, y, w, h, Target(source), sx, sy, rop);
-            if (screen && mapDepth == 0) RequestPresent();
+            if (screen && mapDepth == 0) UiChanged();
             return result;
         }
         static int CaptureDib(IntPtr dest, int x, int y, int w, int h, int sx, int sy, int sw, int sh, IntPtr bits, IntPtr info, uint usage, uint rop)
         {
             bool screen = IsScreen(dest);
             int result = StretchDIBits(Target(dest), x, y, w, h, sx, sy, sw, sh, bits, info, usage, rop);
-            if (screen && mapDepth == 0) RequestPresent();
+            if (screen && mapDepth == 0) UiChanged();
             return result;
         }
         // Primitive screen draws are uncommon in the QuickDraw engine. Copy the
@@ -867,10 +889,11 @@ namespace Imp2Net
         static void FinishPrimitive(IntPtr original, IntPtr target, int saved)
         {
             if (saved != 0) RestoreDC(target, saved);
-            if (target != original && mapDepth == 0) RequestPresent();
+            if (target != original && mapDepth == 0) UiChanged();
         }
-        static int CaptureFill(IntPtr dc, IntPtr rect, IntPtr brush) { int r = FillRect(Target(dc), rect, brush); if (IsScreen(dc) && mapDepth == 0) RequestPresent(); return r; }
-        static int CaptureFrame(IntPtr dc, IntPtr rect, IntPtr brush) { int r = FrameRect(Target(dc), rect, brush); if (IsScreen(dc) && mapDepth == 0) RequestPresent(); return r; }
+        static void UiChanged() { UiTextRenderer.Invalidate(); RequestPresent(); }
+        static int CaptureFill(IntPtr dc, IntPtr rect, IntPtr brush) { int r = FillRect(Target(dc), rect, brush); if (IsScreen(dc) && mapDepth == 0) UiChanged(); return r; }
+        static int CaptureFrame(IntPtr dc, IntPtr rect, IntPtr brush) { int r = FrameRect(Target(dc), rect, brush); if (IsScreen(dc) && mapDepth == 0) UiChanged(); return r; }
         static bool CaptureRectangle(IntPtr dc, int l, int t, int r, int b) { IntPtr target; int saved = PreparePrimitive(dc, out target); bool result = Rectangle(target, l, t, r, b); FinishPrimitive(dc, target, saved); return result; }
         static bool CapturePolyline(IntPtr dc, IntPtr points, int count) { IntPtr target; int saved = PreparePrimitive(dc, out target); bool result = Polyline(target, points, count); FinishPrimitive(dc, target, saved); return result; }
         static bool CaptureLine(IntPtr dc, int x, int y) { IntPtr target; int saved = PreparePrimitive(dc, out target); bool result = LineTo(target, x, y); FinishPrimitive(dc, target, saved); if (target != dc) MoveToEx(target, x, y, IntPtr.Zero); return result; }
@@ -1191,6 +1214,7 @@ namespace Imp2Net
             if (message == 0x82)
             {
                 menuEdits.Clear();
+                UiTextRenderer.Release();
                 ReleaseBacking(ref mapDc, ref mapBitmap, ref mapOldBitmap);
                 ReleaseBacking(ref uiDc, ref uiBitmap, ref uiOldBitmap);
                 ReleaseMapSkin();

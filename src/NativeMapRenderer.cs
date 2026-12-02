@@ -39,6 +39,10 @@ namespace Imp2Net
         delegate byte MiniIndicator(IntPtr self);
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void CopyBits(IntPtr source, IntPtr destination, IntPtr sr, IntPtr dr, int mode, IntPtr mask);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate void TownLabelStyle(int face, int size, int colorStyle);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate void SeaLabelStyle(int face, int size, int colorStyle, int font);
 
         static readonly Draw drawHook = OnDraw;
         static readonly CopyBits copyHook = OnMapCopy;
@@ -54,6 +58,15 @@ namespace Imp2Net
         static readonly Border borderHook=OnBorder;
         static readonly ConvertEdgePoint edgePointHook=OnEdgePoint;
         static readonly SetCamera capitalCameraHook = OnCapitalCamera;
+        internal const int TownLabelStyleTarget = 0x403d28, SeaLabelStyleTarget = 0x401a8c, SeaLabelColorTarget = 0x4029aa;
+        internal const int SeaLabelStyleSite = 0x55d74e, SeaLabelColorSite = 0x55d764;
+        internal static readonly int[] TownLabelStyleSites = { 0x55ef32, 0x55f107 };
+        static readonly TownLabelStyle townLabelStyleHook = SetTownLabelStyle;
+        static readonly SeaLabelStyle seaLabelStyleHook = SetSeaLabelStyle;
+        static readonly NativeInt seaLabelColorHook = SetSeaLabelColor;
+        static TownLabelStyle originalTownLabelStyle;
+        static SeaLabelStyle originalSeaLabelStyle;
+        static NativeInt originalSeaLabelColor;
         static ConvertEdgePoint originalEdgePoint;
         static SetCamera originalCapitalCamera, baseCamera;
         static IntPtr edgePointTarget;
@@ -89,9 +102,9 @@ namespace Imp2Net
         public static string Diagnostics()
         {
             double[] times=drawTimes.ToArray(); Array.Sort(times);
-            return String.Format(CultureInfo.InvariantCulture,"frames={0}, recentDrawSamples={1}, drawP50Ms={2:F3}, drawP95Ms={3:F3}, camera=({4},{5}), terrainRestores={6}, terrainRestoreMisses={7}, terrainRestoreErrors={8}, animationPaints={9}, selectionFlashes={10}",
+            return String.Format(CultureInfo.InvariantCulture,"frames={0}, recentDrawSamples={1}, drawP50Ms={2:F3}, drawP95Ms={3:F3}, camera=({4},{5}), terrainRestores={6}, terrainRestoreMisses={7}, terrainRestoreErrors={8}, animationPaints={9}, selectionFlashes={10}, mapTextScale={11:F3}",
                 Frames,times.Length,times.Length==0?0:times[(times.Length-1)/2],times.Length==0?0:times[(int)((times.Length-1)*.95)],
-                active==IntPtr.Zero?0:Marshal.ReadInt32(active,0x64),active==IntPtr.Zero?0:Marshal.ReadInt32(active,0x68),terrainRestores,terrainRestoreMisses,Imp2Net.Graphics.NativeMapCache.RegenerationErrors,animationPaints,selectionFlashes);
+                active==IntPtr.Zero?0:Marshal.ReadInt32(active,0x64),active==IntPtr.Zero?0:Marshal.ReadInt32(active,0x68),terrainRestores,terrainRestoreMisses,Imp2Net.Graphics.NativeMapCache.RegenerationErrors,animationPaints,selectionFlashes,WindowedMapBridge.MapTextScale);
         }
 
         public static void Log(string value)
@@ -123,6 +136,9 @@ namespace Imp2Net
             NativePatch.Require(0x71186c,BitConverter.GetBytes(0x402f6d));
             NativePatch.Require(FlashSelectionAddress, FlashSelectionSignature);
             foreach (int site in AnimationInvalidateSites) NativePatch.RequireCall(site, AnimationInvalidateTarget);
+            foreach (int site in TownLabelStyleSites) NativePatch.RequireCall(site, TownLabelStyleTarget);
+            NativePatch.RequireCall(SeaLabelStyleSite, SeaLabelStyleTarget);
+            NativePatch.RequireCall(SeaLabelColorSite, SeaLabelColorTarget);
             byte[] miniIndicatorBytes={0xa0,0x64,1,0x75,0,0x66,0x8b,0x9e,0x94,0,0,0,0x84,0xc0};
             NativePatch.Require(0x60efc0,miniIndicatorBytes);
             RequireGeometry();
@@ -139,6 +155,9 @@ namespace Imp2Net
             borderColor=(NativeInt)Marshal.GetDelegateForFunctionPointer((IntPtr)0x4010f5,typeof(NativeInt));
             foreColor=(NativeInt)Marshal.GetDelegateForFunctionPointer((IntPtr)0x4067f8,typeof(NativeInt));
             backColor=(NativeInt)Marshal.GetDelegateForFunctionPointer((IntPtr)0x402379,typeof(NativeInt));
+            originalTownLabelStyle = (TownLabelStyle)Marshal.GetDelegateForFunctionPointer((IntPtr)TownLabelStyleTarget, typeof(TownLabelStyle));
+            originalSeaLabelStyle = (SeaLabelStyle)Marshal.GetDelegateForFunctionPointer((IntPtr)SeaLabelStyleTarget, typeof(SeaLabelStyle));
+            originalSeaLabelColor = (NativeInt)Marshal.GetDelegateForFunctionPointer((IntPtr)SeaLabelColorTarget, typeof(NativeInt));
             moveTo=(NativePoint)Marshal.GetDelegateForFunctionPointer((IntPtr)0x408e13,typeof(NativePoint));
             lineTo=(NativePoint)Marshal.GetDelegateForFunctionPointer((IntPtr)0x403323,typeof(NativePoint));
             originalMiniDraw=(Draw)Marshal.GetDelegateForFunctionPointer((IntPtr)0x402f6d,typeof(Draw));
@@ -177,6 +196,10 @@ namespace Imp2Net
             originalInvalidate = (InvalidateView)Marshal.GetDelegateForFunctionPointer((IntPtr)AnimationInvalidateTarget, typeof(InvalidateView));
             foreach (int site in AnimationInvalidateSites)
                 NativePatch.Write(site, NativePatch.Branch(0xe8, site, Marshal.GetFunctionPointerForDelegate(animationInvalidateHook).ToInt32()));
+            foreach (int site in TownLabelStyleSites)
+                NativePatch.Write(site, NativePatch.Branch(0xe8, site, Marshal.GetFunctionPointerForDelegate(townLabelStyleHook).ToInt32()));
+            NativePatch.Write(SeaLabelStyleSite, NativePatch.Branch(0xe8, SeaLabelStyleSite, Marshal.GetFunctionPointerForDelegate(seaLabelStyleHook).ToInt32()));
+            NativePatch.Write(SeaLabelColorSite, NativePatch.Branch(0xe8, SeaLabelColorSite, Marshal.GetFunctionPointerForDelegate(seaLabelColorHook).ToInt32()));
             originalMini = (MiniSize)Marshal.GetDelegateForFunctionPointer(NativePatch.Trampoline(0x60ecd0,
                 new byte[] { 0x8b,0x44,0x24,4,0x8b,0x10 }, miniHook), typeof(MiniSize));
             WindowedMapBridge.MapActive = IsActive;
@@ -191,6 +214,32 @@ namespace Imp2Net
             Resize(WindowedMapBridge.ClientWidth, WindowedMapBridge.ClientHeight);
             installed = true;
             Log("Native map renderer installed; bounded 3840x2160 presentation, native 64px tile pitch.");
+        }
+
+        internal static int ScaleMapLabelSize(int size, double scale)
+        {
+            return size > 0 ? (int)Math.Round(size * scale, MidpointRounding.AwayFromZero) : size;
+        }
+
+        // The native paths measure and center each label after selecting its font.
+        static void SetTownLabelStyle(int face, int size, int colorStyle)
+        {
+            if (WindowedMapBridge.InsideMapDraw) size = ScaleMapLabelSize(size, WindowedMapBridge.MapTextScale);
+            originalTownLabelStyle(face, size, colorStyle);
+        }
+
+        static void SetSeaLabelStyle(int face, int size, int colorStyle, int font)
+        {
+            if (WindowedMapBridge.InsideMapDraw) size = ScaleMapLabelSize(size, WindowedMapBridge.MapTextScale);
+            originalSeaLabelStyle(face, size, colorStyle, font);
+        }
+
+        static void SetSeaLabelColor(int paletteIndex)
+        {
+            if (WindowedMapBridge.InsideMapDraw && WindowedMapBridge.MapTextScale > 1)
+                foreColor(0xe8de9b); // COLORREF for RGB(155, 222, 232).
+            else
+                originalSeaLabelColor(paletteIndex);
         }
 
         static void RequireGeometry()

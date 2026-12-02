@@ -37,6 +37,7 @@ namespace Imp2Net
                 cache = NativeMapCache.Install();
                 NativeMapRenderer.Initialize();
                 NativeMapInput.Install();
+                BuilderResourceCycle.Install();
                 NativeMapInput.OriginalMouseDispatch = WindowedMapBridge.DispatchOriginalMouse;
                 NativeMapInput.PhysicalCursor = delegate { WindowedMapBridge.Point p=WindowedMapBridge.GetPhysicalCursor(); return new NativeMapInput.Point { X=p.X,Y=p.Y }; };
                 WindowedMapBridge.MapCursorToProxy = delegate(int x,int y) {

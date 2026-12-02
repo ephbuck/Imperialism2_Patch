@@ -395,12 +395,27 @@ class TestNativeMapProjection
             checks += CompareBytes(file, NativeMapRenderer.FlashSelectionAddress, NativeMapRenderer.FlashSelectionSignature);
             foreach (int site in NativeMapRenderer.AnimationInvalidateSites)
                 checks += CompareBytes(file, site, NativePatch.Branch(0xe8, site, NativeMapRenderer.AnimationInvalidateTarget));
+            foreach (int site in NativeMapRenderer.TownLabelStyleSites)
+                checks += CompareBytes(file, site, NativePatch.Branch(0xe8, site, NativeMapRenderer.TownLabelStyleTarget));
+            checks += CompareBytes(file, NativeMapRenderer.SeaLabelStyleSite, NativePatch.Branch(0xe8, NativeMapRenderer.SeaLabelStyleSite, NativeMapRenderer.SeaLabelStyleTarget));
+            checks += CompareBytes(file, NativeMapRenderer.SeaLabelColorSite, NativePatch.Branch(0xe8, NativeMapRenderer.SeaLabelColorSite, NativeMapRenderer.SeaLabelColorTarget));
+            if (WindowedMapBridge.ResolveMapTextScale(800, 0) != 1 ||
+                WindowedMapBridge.ResolveMapTextScale(1360, 0) != 1.125 ||
+                WindowedMapBridge.ResolveMapTextScale(1920, 0) != 1.25 ||
+                WindowedMapBridge.ResolveMapTextScale(3840, 0) != 1.25 ||
+                WindowedMapBridge.ResolveMapTextScale(3840, 1) != 1 ||
+                WindowedMapBridge.ResolveMapTextScale(1280, 2) != 1.5 ||
+                NativeMapRenderer.ScaleMapLabelSize(14, 1.25) != 18 ||
+                NativeMapRenderer.ScaleMapLabelSize(18, 1.25) != 23 ||
+                NativeMapRenderer.ScaleMapLabelSize(0, 1.25) != 0)
+                throw new Exception("Map label sizing no longer follows the automatic and configured scales.");
+            checks += 9;
             checks += CheckSeaZoneLines(file, IntPtr.Add(code, 1536));
             checks += CheckResizeCameraKeepsAnimationAligned(file, IntPtr.Add(code, 2048), map);
             byte[] parkedCoordinate = BitConverter.GetBytes(NativeMapInput.ParkedMapCoordinate);
             checks += CompareBytes(file, 0x60ab70, new byte[] { 0xb8, parkedCoordinate[0], parkedCoordinate[1], parkedCoordinate[2], parkedCoordinate[3],
                 0xa3, 0xf8, 0x08, 0x76, 0x00, 0xa3, 0xfc, 0x08, 0x76, 0x00, 0xc3 });
-            Console.WriteLine("PASS: {0} native projection, resize animation alignment, camera bounds, edge, sea borders, zoom visibility, animation dispatch and minimap block ABI checks.",checks);return 0;
+            Console.WriteLine("PASS: {0} native projection, resize animation alignment, camera bounds, edge, sea borders, map labels, zoom visibility, animation dispatch and minimap block ABI checks.",checks);return 0;
         }
         finally { Marshal.FreeHGlobal(xy);Marshal.FreeHGlobal(map);if(code!=IntPtr.Zero)VirtualFree(code,UIntPtr.Zero,0x8000); }
     }

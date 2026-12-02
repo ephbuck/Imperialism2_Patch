@@ -18,7 +18,7 @@ $obj = Join-Path $repo 'obj\windowed-map'
 New-Item -ItemType Directory -Path $obj -Force | Out-Null
 $csc = 'C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe'
 $ilasm = 'C:\Windows\Microsoft.NET\Framework\v4.0.30319\ilasm.exe'
-$sources = @('Imp2Net.cs','WorldSync.cs','MapViewportGeometry.cs','HdLayout.cs','NativeMapCache.cs','NativeMapInput.cs','NativeMapRenderer.cs','WindowedMapBridge.cs','WindowedMapStartup.cs') |
+$sources = @('Imp2Net.cs','WorldSync.cs','MapViewportGeometry.cs','HdLayout.cs','NativeMapCache.cs','NativeMapInput.cs','NativeMapRenderer.cs','BuilderResourceCycle.cs','UiTextRenderer.cs','WindowedMapBridge.cs','WindowedMapStartup.cs') |
     ForEach-Object { Join-Path $PSScriptRoot $_ }
 & $csc /nologo /platform:x86 /target:library /optimize+ /r:System.Drawing.dll /r:System.Windows.Forms.dll "/out:$obj\Imp2Net.dll" @sources
 if ($LASTEXITCODE -ne 0) { throw 'Windowed map compilation failed.' }

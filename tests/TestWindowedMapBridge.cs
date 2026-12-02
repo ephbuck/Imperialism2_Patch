@@ -17,6 +17,12 @@ class VerifyWindowBridge
     [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr value);
     [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
     [DllImport("gdi32.dll")] static extern bool GdiFlush();
+    [DllImport("gdi32.dll")] static extern bool BitBlt(IntPtr dc, int x, int y, int width, int height, IntPtr source, int sx, int sy, uint operation);
+    [DllImport("gdi32.dll")] static extern bool PatBlt(IntPtr dc, int x, int y, int width, int height, uint operation);
+    [DllImport("gdi32.dll")] static extern uint SetTextColor(IntPtr dc, uint color);
+    [DllImport("gdi32.dll")] static extern int SetBkMode(IntPtr dc, int mode);
+    [DllImport("user32.dll", ExactSpelling = true)] static extern IntPtr SendMessageW(IntPtr window, uint message, IntPtr wp, IntPtr lp);
+    [DllImport("gdi32.dll", ExactSpelling = true)] static extern int GetObjectA(IntPtr handle, int size, IntPtr value);
     [DllImport("user32.dll")] static extern uint GetGuiResources(IntPtr process,uint flags);
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out WindowedMapBridge.Rect rect);
     [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr window);
@@ -60,6 +66,7 @@ class VerifyWindowBridge
                 edit = (IntPtr)BridgeCall("CreateWindow", 0u, editClass, IntPtr.Zero, 0x50810001u,
                     396, 346, 300, 16, parent.Handle, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
                 CheckChildBounds(parent.Handle, edit, 634, 519, 450, 24);
+                int originalHeight = MenuEditFontHeight(edit);
 
                 // The engine updates the logical position with SWP_NOSIZE.
                 Eq((bool)BridgeCall("PositionWindow", edit, IntPtr.Zero, 400, 352, 0, 0, 0x215u) ? 1 : 0, 1, "native edit move");
@@ -70,6 +77,7 @@ class VerifyWindowBridge
                 Set("Layout", new HdLayout(3440, 1440, 1, 1, .2, 2));
                 BridgeCall("RelayoutMenuEdits");
                 CheckChildBounds(parent.Handle, edit, 1720, 845, 720, 38);
+                Eq(MenuEditFontHeight(edit) > originalHeight ? 1 : 0, 1, "menu edit font grows with the canvas");
                 var text = new StringBuilder(32);
                 GetWindowTextA(edit, text, text.Capacity);
                 Eq(text.ToString() == "New Portugal" ? 1 : 0, 1, "menu relayout preserves native edit contents");
@@ -88,6 +96,76 @@ class VerifyWindowBridge
                 viewField.SetValue(null, IntPtr.Zero);
                 Set("Layout", new HdLayout(1280, 900, 1, 1, .2, 1));
                 Marshal.FreeHGlobal(editClass);
+            }
+        }
+    }
+    static int MenuEditFontHeight(IntPtr edit)
+    {
+        IntPtr data = Marshal.AllocHGlobal(60);
+        try
+        {
+            IntPtr font = SendMessageW(edit, 0x31, IntPtr.Zero, IntPtr.Zero);
+            if (GetObjectA(font, 60, data) != 60) throw new Exception("Cannot read edit font.");
+            return Math.Abs(Marshal.ReadInt32(data));
+        }
+        finally { Marshal.FreeHGlobal(data); }
+    }
+
+    static void CheckUiText()
+    {
+        IntPtr info = Marshal.AllocHGlobal(40), text = Marshal.StringToHGlobalAnsi("Orders");
+        IntPtr rect = Marshal.AllocHGlobal(16), dc = CreateCompatibleDC(IntPtr.Zero);
+        IntPtr bitmap = IntPtr.Zero, previous = IntPtr.Zero;
+        using (var font = new Font("Arial", 18, FontStyle.Bold, GraphicsUnit.Pixel))
+        {
+            IntPtr selected = font.ToHfont(), oldFont = SelectObject(dc, selected);
+            try
+            {
+                Marshal.Copy(new[] { 40, 800, 600, 0x00100001, 0, 0, 0, 0, 0, 0 }, 0, info, 10);
+                IntPtr bits;
+                bitmap = CreateDIBSection(dc, info, 0, out bits, IntPtr.Zero, 0);
+                previous = SelectObject(dc, bitmap);
+                IntPtr ui = Field("uiDc");
+                var label = new WindowedMapBridge.Rect { Left = 80, Top = 40, Right = 250, Bottom = 70 };
+                Marshal.StructureToPtr(label, rect, false);
+                PatBlt(dc, 0, 0, 800, 600, 0x42);
+                SetTextColor(dc, 0xffffff);
+                SetBkMode(dc, 1);
+                Eq(UiTextRenderer.Capture(dc, text, -1, rect, 0x810) > 0 ? 1 : 0, 1, "original UI paint runs");
+                BitBlt(ui, 0, 0, 800, 600, dc, 0, 0, 0xcc0020);
+                IntPtr clean = UiTextRenderer.Prepare(ui);
+                Eq(clean != ui ? 1 : 0, 1, "published text gets a clean backing");
+                using (var output = new Bitmap(540, 160))
+                using (Graphics display = Graphics.FromImage(output))
+                {
+                    IntPtr target = display.GetHdc();
+                    try { Eq(UiTextRenderer.Draw(target, new PixelRect(0, 0, 540, 160), 0, 0, 270, 80) ? 1 : 0, 1, "text redraws at destination scale"); }
+                    finally { display.ReleaseHdc(target); }
+                    bool gray = false;
+                    for (int y = 80; y < 140; ++y)
+                        for (int x = 160; x < 330; ++x)
+                        {
+                            Color pixel = output.GetPixel(x, y);
+                            gray |= pixel.R == pixel.G && pixel.G == pixel.B && pixel.R > 0 && pixel.R < 255;
+                        }
+                    Eq(gray ? 1 : 0, 1, "final-resolution glyphs contain grayscale edge pixels");
+                }
+                PatBlt(ui, 80, 40, 170, 30, 0xff0062);
+                UiTextRenderer.Invalidate();
+                Eq(UiTextRenderer.Prepare(ui) == ui ? 1 : 0, 1, "overwritten text never reappears");
+                Eq((int)GetPixel(ui, 90, 50), 0xffffff, "overwriting game artwork stays visible");
+            }
+            finally
+            {
+                UiTextRenderer.Release();
+                if (previous != IntPtr.Zero) SelectObject(dc, previous);
+                if (bitmap != IntPtr.Zero) DeleteObject(bitmap);
+                SelectObject(dc, oldFont);
+                DeleteObject(selected);
+                DeleteDC(dc);
+                Marshal.FreeHGlobal(rect);
+                Marshal.FreeHGlobal(text);
+                Marshal.FreeHGlobal(info);
             }
         }
     }
@@ -766,6 +844,7 @@ class VerifyWindowBridge
                 Console.WriteLine("PASS: installed sidebar molding stays attached at all four tested resolutions.");
                 Console.WriteLine("PASS: status text appears once with the installed backdrop at 3840x2089 and after resizing.");
             }
+            CheckUiText();
             Console.WriteLine("PASS: {0} real GDI compositor/DIB/input checks, including frame trim through six successive layouts.",checks);
         }
         finally { Marshal.FreeHGlobal(bits);Marshal.FreeHGlobal(bmi); }
