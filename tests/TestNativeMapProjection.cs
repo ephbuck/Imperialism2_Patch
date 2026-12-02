@@ -14,6 +14,7 @@ class TestNativeMapProjection
     static int EdgeVisibility(IntPtr map) { return edgeVisible; }
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate byte BlockHandler(IntPtr owner);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int BlockCall(IntPtr owner);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int SelectionClipCall(IntPtr map, IntPtr port, IntPtr bounds);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate void SeaLine(int column1, int row1, int xOffset1, int yOffset1,
         int column2, int row2, int xOffset2, int yOffset2);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate void LinePoint(int x, int y);
@@ -23,6 +24,8 @@ class TestNativeMapProjection
     [DllImport("kernel32.dll")] static extern IntPtr VirtualAlloc(IntPtr p,UIntPtr n,uint allocation,uint protect);
     [DllImport("kernel32.dll")] static extern bool VirtualFree(IntPtr p,UIntPtr n,uint kind);
     static int animationDraws, nativeInvalidations, flashPhase;
+    static int flashDraws, redrawsAtFlash, clipChecks;
+    static IntPtr checkedPort;
     static NativeMapRenderer.Rect renderedAnimation;
     static void RecordAnimation(IntPtr map, IntPtr area)
     {
@@ -39,14 +42,18 @@ class TestNativeMapProjection
         if (Marshal.ReadInt32(map, 0x34) != expectedWidth ||
             (int)typeof(WindowedMapBridge).GetField("mapDepth", StaticPrivate).GetValue(null) != edgeVisible)
             throw new Exception("Selection flash used the wrong backing or viewport.");
+        Marshal.WriteByte(map, 0x78, (byte)phase);
+        redrawsAtFlash = animationDraws;
+        flashDraws++;
         flashPhase = phase;
     }
+    static byte CheckNativeClip(IntPtr port) { checkedPort = port; clipChecks++; return 0; }
     static void BindRendererCallback(string fieldName, string method)
     {
         FieldInfo field = typeof(NativeMapRenderer).GetField(fieldName, StaticPrivate);
         field.SetValue(null, Delegate.CreateDelegate(field.FieldType, typeof(TestNativeMapProjection).GetMethod(method, StaticPrivate)));
     }
-    static int CheckMapAnimations(IntPtr map)
+    static int CheckMapAnimations(IntPtr map, IntPtr clipFixture)
     {
         BindRendererCallback("originalDraw", "RecordAnimation");
         BindRendererCallback("originalInvalidate", "RecordNativeInvalidation");
@@ -79,13 +86,71 @@ class TestNativeMapProjection
             if (flashPhase != 1) throw new Exception("Blink phase did not reach the native callback.");
             flash.Invoke(null, new object[] { map, 0 });
             if (flashPhase != 0) throw new Exception("Blink phase did not switch back.");
+            int selectionChecks = CheckSelectionRedraw(map, area, clipFixture, flash);
             edgeVisible = 0;
             invalidate.Invoke(null, args);
             flash.Invoke(null, new object[] { map, 1 });
             if (nativeInvalidations != 1 || flashPhase != 1) throw new Exception("Hidden views lost their native animation callbacks.");
-            return 7;
+            return 7 + selectionChecks;
         }
         finally { NativeMapInput.Clear(); Marshal.FreeHGlobal(area); }
+    }
+    static int CheckSelectionRedraw(IntPtr map, IntPtr area, IntPtr code, MethodInfo flash)
+    {
+        BindRendererCallback("originalSelectionClip", "CheckNativeClip");
+        var finishFrame = typeof(NativeMapRenderer).GetMethod("FinishMapFrame", StaticPrivate);
+        // Match the flash routine's native call: ESI holds the map, ESP+0x24
+        // holds the local rectangle, and the C caller pushes the port.
+        byte[] caller = {
+            0x56, 0x83, 0xec, 0x34, 0x8b, 0x74, 0x24, 0x3c, 0x8b, 0x44, 0x24, 0x44,
+            0x8b, 0x10, 0x89, 0x54, 0x24, 0x24, 0x8b, 0x50, 4, 0x89, 0x54, 0x24, 0x28,
+            0x8b, 0x50, 8, 0x89, 0x54, 0x24, 0x2c, 0x8b, 0x50, 0x0c, 0x89, 0x54, 0x24, 0x30,
+            0xff, 0x74, 0x24, 0x40, 0, 0, 0, 0, 0,
+            0x83, 0xc4, 4, 0x0f, 0xb6, 0xc0, 0x83, 0xc4, 0x34, 0x5e, 0xc3
+        };
+        const int callOffset = 43, targetOffset = 64;
+        int site = code.ToInt32() + callOffset, target = code.ToInt32() + targetOffset;
+        Array.Copy(NativePatch.Branch(0xe8, site, target), 0, caller, callOffset, 5);
+        Marshal.Copy(caller, 0, code, caller.Length);
+        Marshal.Copy(new byte[] { 0x31, 0xc0, 0xc3 }, 0, IntPtr.Add(code, targetOffset), 3);
+        NativeMapRenderer.InstallSelectionClipHook(site, target);
+        try
+        {
+            var clip = (SelectionClipCall)Marshal.GetDelegateForFunctionPointer(code, typeof(SelectionClipCall));
+            var port = new IntPtr(0x1234);
+            Marshal.StructureToPtr(new NativeMapRenderer.Rect { Left = 800, Top = 640, Right = 864, Bottom = 704 }, area, false);
+            int draws = animationDraws;
+            if (clip(map, port, area) != 1 || clipChecks != 0 || animationDraws != draws)
+                throw new Exception("The normal blink phase still depends on the native terrain cache.");
+
+            // A new selection can receive its highlight before the previous
+            // selection's queued redraw is presented. The highlight must win.
+            flash.Invoke(null, new object[] { map, 1 });
+            if (clip(map, port, area) != 0 || clipChecks != 1 || checkedPort != port)
+                throw new Exception("Highlight bypassed the native clip predicate or altered its port argument.");
+            int flashes = flashDraws;
+            finishFrame.Invoke(null, null);
+            if (animationDraws != draws + 1 || renderedAnimation.Left != 800 || renderedAnimation.Top != 640 ||
+                renderedAnimation.Right != 864 || renderedAnimation.Bottom != 704 ||
+                flashDraws != flashes + 1 || redrawsAtFlash != animationDraws || flashPhase != 1)
+                throw new Exception("A queued redraw overwrote the new unit's highlight.");
+            finishFrame.Invoke(null, null);
+            if (flashDraws != flashes + 1) throw new Exception("Highlight was repainted without map damage.");
+
+            flash.Invoke(null, new object[] { map, 0 });
+            flashes = flashDraws;
+            if (clip(map, port, area) != 1) throw new Exception("The next normal phase did not queue a redraw.");
+            finishFrame.Invoke(null, null);
+            if (animationDraws != draws + 2 || flashDraws != flashes)
+                throw new Exception("A stale highlight was painted over the normal phase.");
+
+            edgeVisible = 0;
+            if (clip(map, port, area) != 0 || clipChecks != 2)
+                throw new Exception("Hidden map selection did not use its native clip predicate.");
+            edgeVisible = 1;
+            return 7;
+        }
+        finally { NativePatch.Rollback(); }
     }
     static int CheckNativeZoomVisibility(IntPtr map)
     {
@@ -374,7 +439,7 @@ class TestNativeMapProjection
                 }
                 NativeMapInput.Clear();edgeVisible=1;Marshal.WriteInt32(point,77);Marshal.WriteInt32(point,4,88);call(view,point);
                 if(Marshal.ReadInt32(point)!=78 || Marshal.ReadInt32(point,4)!=89)throw new Exception("Inactive edge callback changed native conversion");checks++;
-                checks += CheckMapAnimations(map);
+                checks += CheckMapAnimations(map, IntPtr.Add(code, 3072));
                 checks += CheckNativeZoomVisibility(map);
             }
             finally { Marshal.FreeHGlobal(view);Marshal.FreeHGlobal(vtable);Marshal.FreeHGlobal(point); }
@@ -393,6 +458,8 @@ class TestNativeMapProjection
             }
             finally { NativePatch.Rollback();GC.KeepAlive(handler); }
             checks += CompareBytes(file, NativeMapRenderer.FlashSelectionAddress, NativeMapRenderer.FlashSelectionSignature);
+            checks += CompareBytes(file, NativeMapRenderer.SelectionClipSite, NativePatch.Branch(0xe8, NativeMapRenderer.SelectionClipSite, NativeMapRenderer.SelectionClipTarget));
+            checks += CompareBytes(file, NativeMapRenderer.SelectionClipSite + 5, NativeMapRenderer.SelectionClipContinuation);
             foreach (int site in NativeMapRenderer.AnimationInvalidateSites)
                 checks += CompareBytes(file, site, NativePatch.Branch(0xe8, site, NativeMapRenderer.AnimationInvalidateTarget));
             foreach (int site in NativeMapRenderer.TownLabelStyleSites)

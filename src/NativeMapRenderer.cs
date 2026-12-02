@@ -21,6 +21,10 @@ namespace Imp2Net
         delegate void Idle(IntPtr self);
         [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
         delegate void FlashSelection(IntPtr self, int phase);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate byte IsClipEmpty(IntPtr port);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        delegate byte SelectionClip(IntPtr port, IntPtr map, IntPtr bounds);
         [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
         delegate void InvalidateView(IntPtr self, IntPtr rect, int erase);
         [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
@@ -48,10 +52,14 @@ namespace Imp2Net
         static readonly CopyBits copyHook = OnMapCopy;
         static readonly Idle focusHook = OnFocus, transparentHook = OnTransparent;
         static readonly FlashSelection flashHook = OnFlashSelection;
+        static readonly SelectionClip selectionClipHook = OnSelectionClip;
         static readonly InvalidateView animationInvalidateHook = OnAnimationInvalidate;
         internal static readonly int[] AnimationInvalidateSites = { 0x4b7dfc, 0x4b8285, 0x4b84a0 };
         internal const int AnimationInvalidateTarget = 0x408a49, FlashSelectionAddress = 0x609e00;
         internal static readonly byte[] FlashSelectionSignature = { 0x8a, 0x44, 0x24, 0x04, 0x8b, 0x11 };
+        internal const int SelectionClipSite = 0x60a00c, SelectionClipTarget = 0x40113b;
+        internal static readonly byte[] SelectionClipContinuation = { 0x83, 0xc4, 4, 0x84, 0xc0, 0x0f, 0x85, 0x9b, 0, 0, 0 };
+        const int SelectionPhaseOffset = 0x78;
         static readonly MiniSize miniHook = OnMiniSize;
         static readonly Draw miniDrawHook=OnMiniDraw;
         static readonly MiniIndicator miniIndicatorHook=OnMiniIndicator;
@@ -75,6 +83,7 @@ namespace Imp2Net
         static Draw originalDraw;
         static Idle originalFocus, originalTransparent;
         static FlashSelection originalFlash;
+        static IsClipEmpty originalSelectionClip;
         static InvalidateView originalInvalidate;
         static MiniSize originalMini;
         static Draw originalMiniDraw;
@@ -86,6 +95,7 @@ namespace Imp2Net
         static IntPtr active, mini;
         static IntPtr animationMap;
         static Rect animationDirty;
+        static bool selectionNeedsRedraw;
         static IntPtr rectangle = Marshal.AllocHGlobal(16);
         static bool installed, drawing, sizeDirty = true;
         static bool restoringTerrain;
@@ -135,6 +145,8 @@ namespace Imp2Net
             NativePatch.Require(0x40a2ae, NativePatch.Branch(0xe9, 0x40a2ae, 0x55aa30));
             NativePatch.Require(0x71186c,BitConverter.GetBytes(0x402f6d));
             NativePatch.Require(FlashSelectionAddress, FlashSelectionSignature);
+            NativePatch.RequireCall(SelectionClipSite, SelectionClipTarget);
+            NativePatch.Require(SelectionClipSite + 5, SelectionClipContinuation);
             foreach (int site in AnimationInvalidateSites) NativePatch.RequireCall(site, AnimationInvalidateTarget);
             foreach (int site in TownLabelStyleSites) NativePatch.RequireCall(site, TownLabelStyleTarget);
             NativePatch.RequireCall(SeaLabelStyleSite, SeaLabelStyleTarget);
@@ -193,6 +205,8 @@ namespace Imp2Net
                 new byte[] { 0x6a,0xff,0x68,0xf8,0x3c,0x6d,0 }, transparentHook), typeof(Idle));
             originalFlash = (FlashSelection)Marshal.GetDelegateForFunctionPointer(NativePatch.Trampoline(FlashSelectionAddress,
                 FlashSelectionSignature, flashHook), typeof(FlashSelection));
+            originalSelectionClip = (IsClipEmpty)Marshal.GetDelegateForFunctionPointer((IntPtr)SelectionClipTarget, typeof(IsClipEmpty));
+            InstallSelectionClipHook(SelectionClipSite, SelectionClipTarget);
             originalInvalidate = (InvalidateView)Marshal.GetDelegateForFunctionPointer((IntPtr)AnimationInvalidateTarget, typeof(InvalidateView));
             foreach (int site in AnimationInvalidateSites)
                 NativePatch.Write(site, NativePatch.Branch(0xe8, site, Marshal.GetFunctionPointerForDelegate(animationInvalidateHook).ToInt32()));
@@ -205,11 +219,11 @@ namespace Imp2Net
             WindowedMapBridge.MapActive = IsActive;
             WindowedMapBridge.SizeChanged = Resize;
             WindowedMapBridge.RenderMap = Redraw;
-            WindowedMapBridge.RenderMapAnimations = DrawPendingAnimation;
+            WindowedMapBridge.RenderMapAnimations = FinishMapFrame;
             Imp2Net.Graphics.NativeMapCache.EnsureTerrain=EnsureTerrain;
             NativeMapInput.MapDestroyed = delegate(IntPtr map) {
                 if (animationMap == map) animationMap = IntPtr.Zero;
-                if (active == map) { active = IntPtr.Zero; mini = IntPtr.Zero; }
+                if (active == map) { active = IntPtr.Zero; mini = IntPtr.Zero; selectionNeedsRedraw = false; }
             };
             Resize(WindowedMapBridge.ClientWidth, WindowedMapBridge.ClientHeight);
             installed = true;
@@ -354,7 +368,7 @@ namespace Imp2Net
                 if(region.Right<=region.Left || region.Bottom<=region.Top) return -1;
                 Marshal.StructureToPtr(region,IntPtr.Add(scratch,8),false);
                 WindowedMapBridge.BeginMapDraw();
-                try { using(UseNativeMapBounds(map)) originalDraw(map,IntPtr.Add(scratch,8)); }
+                try { DrawMapRegion(map, IntPtr.Add(scratch, 8)); }
                 finally { WindowedMapBridge.EndMapDraw(); }
                 IntPtr world=Marshal.ReadIntPtr((IntPtr)0x7606f4),tiles=Marshal.ReadIntPtr(world,0x10);
                 int slot=Marshal.ReadByte(tiles,tile*40+0x13);
@@ -388,7 +402,7 @@ namespace Imp2Net
             drawing = true;
             long start=Stopwatch.GetTimestamp();
             WindowedMapBridge.BeginMapDraw();
-            try { using(UseNativeMapBounds(map)) originalDraw(map, rectangle); Frames++;WindowedMapBridge.MapFrameReady(); }
+            try { DrawMapRegion(map, rectangle); Frames++;WindowedMapBridge.MapFrameReady(); }
             finally { WindowedMapBridge.EndMapDraw(); drawing = false;
                 drawTimes.Enqueue((Stopwatch.GetTimestamp()-start)*1000.0/Stopwatch.Frequency);
                 if(drawTimes.Count>600) drawTimes.Dequeue(); }
@@ -513,13 +527,47 @@ namespace Imp2Net
         static void OnFlashSelection(IntPtr map, int phase)
         {
             if (map != active || !IsActive()) { originalFlash(map, phase); return; }
+            PaintSelection(map, phase, true);
+            selectionFlashes++;
+        }
+        static void PaintSelection(IntPtr map, int phase, bool requestPresent)
+        {
             WindowedMapBridge.BeginMapDraw();
-            try { using (UseNativeMapBounds(map)) originalFlash(map, phase); selectionFlashes++; }
-            finally { WindowedMapBridge.EndMapDraw(); }
+            try { using (UseNativeMapBounds(map)) originalFlash(map, phase); }
+            finally { WindowedMapBridge.EndMapDraw(requestPresent); }
+        }
+        internal static void InstallSelectionClipHook(int site, int target)
+        {
+            // The flash routine keeps the map in ESI and the map-local dirty
+            // rectangle at ESP+0x24 before pushing the original port argument.
+            byte[] stub = {
+                0x8d, 0x54, 0x24, 0x2c,       // lea edx,[esp+0x2c] (return address and port pushed)
+                0x52, 0x56,                   // push bounds; push map
+                0xff, 0x74, 0x24, 0x0c,       // push the original port
+                0xb8, 0, 0, 0, 0,             // mov eax,callback
+                0xff, 0xd0,                   // call eax
+                0x83, 0xc4, 0x0c, 0xc3        // discard callback args; return to native caller
+            };
+            Buffer.BlockCopy(BitConverter.GetBytes(Marshal.GetFunctionPointerForDelegate(selectionClipHook).ToInt32()), 0, stub, 11, 4);
+            NativePatch.RedirectCall(site, target, stub);
+        }
+        static byte OnSelectionClip(IntPtr port, IntPtr map, IntPtr bounds)
+        {
+            if (map != active || !IsActive() || Marshal.ReadByte(map, SelectionPhaseOffset) != 0)
+                return originalSelectionClip(port);
+
+            // Recompose the normal phase with the current unit, terrain and
+            // labels. The direct erase can restore only a resident cache slot.
+            QueueMapRedraw(map, bounds);
+            return 1; // The native empty-clip branch runs its normal cleanup.
         }
         static void OnAnimationInvalidate(IntPtr map, IntPtr dirty, int erase)
         {
             if (map != active || dirty == IntPtr.Zero || !IsActive()) { originalInvalidate(map, dirty, erase); return; }
+            QueueMapRedraw(map, dirty);
+        }
+        static void QueueMapRedraw(IntPtr map, IntPtr dirty)
+        {
             Rect area = (Rect)Marshal.PtrToStructure(dirty, typeof(Rect));
             if (AccumulateAnimationBounds(area, width, height, animationMap == map, ref animationDirty))
             {
@@ -541,6 +589,21 @@ namespace Imp2Net
             dirty = next;
             return true;
         }
+        static void DrawMapRegion(IntPtr map, IntPtr bounds)
+        {
+            using (UseNativeMapBounds(map)) originalDraw(map, bounds);
+            selectionNeedsRedraw = true;
+        }
+        static void FinishMapFrame()
+        {
+            DrawPendingAnimation();
+            if (!selectionNeedsRedraw || drawing || !IsActive()) return;
+            selectionNeedsRedraw = false;
+            // A regular map draw paints the neutral sprite. Restore the native
+            // highlight after the last redraw and before publishing the frame.
+            int phase = Marshal.ReadByte(active, SelectionPhaseOffset);
+            if (phase != 0) PaintSelection(active, phase, false);
+        }
         static void DrawPendingAnimation()
         {
             if (animationMap == IntPtr.Zero) return;
@@ -551,7 +614,7 @@ namespace Imp2Net
             Marshal.StructureToPtr(animationDirty, rectangle, false);
             drawing = true;
             WindowedMapBridge.BeginMapDraw();
-            try { using (UseNativeMapBounds(map)) originalDraw(map, rectangle); animationPaints++; }
+            try { DrawMapRegion(map, rectangle); animationPaints++; }
             finally { drawing = false; WindowedMapBridge.EndMapDraw(false); }
         }
         static void OnMiniSize(IntPtr self, IntPtr value)
@@ -626,6 +689,19 @@ namespace Imp2Net
         }
         public static void Pointer(int address, Delegate callback)
         { Write(address,BitConverter.GetBytes(Marshal.GetFunctionPointerForDelegate(callback).ToInt32())); }
+        internal static void RedirectCall(int address, int originalTarget, byte[] stub)
+        {
+            RequireCall(address, originalTarget);
+            IntPtr code = VirtualAlloc(IntPtr.Zero, (UIntPtr)stub.Length, 0x3000, 0x04);
+            if (code == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
+            trampolines.Add(code);
+            Marshal.Copy(stub, 0, code, stub.Length);
+            uint old;
+            if (!VirtualProtect(code, (UIntPtr)stub.Length, 0x20, out old) ||
+                !FlushInstructionCache(GetCurrentProcess(), code, (UIntPtr)stub.Length))
+                throw new System.ComponentModel.Win32Exception();
+            Write(address, Branch(0xe8, address, code.ToInt32()));
+        }
         public static IntPtr Trampoline(int address, byte[] displaced, Delegate callback)
         {
             Require(address,displaced);
