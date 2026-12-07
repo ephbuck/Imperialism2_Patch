@@ -3,9 +3,9 @@ using System.Globalization;
 
 namespace Imp2Net.Graphics
 {
-    // One immutable snapshot for composition, input and native viewport size.
-    // All pane edges are quantized once; neither map pixels nor the tile decoder
-    // are scaled. Legacy coordinates remain the game's private 800x600 canvas.
+    // One immutable snapshot for physical pane placement and UI hit testing.
+    // Map magnification uses the detail pane's dimensions separately. Legacy
+    // coordinates remain the game's private 800x600 canvas.
     public sealed class HdLayout
     {
         public readonly int Width, Height;
@@ -13,6 +13,7 @@ namespace Imp2Net.Graphics
         public readonly bool ScaleLimited;
         public readonly long Generation;
         public readonly PixelRect Map, Sidebar, SidebarMain, SidebarDataFoot, SidebarBottomBorder, SidebarFooter, SidebarLeftFoot, SidebarRightFoot, Top, Bottom, Menu;
+        internal readonly PixelRect OverviewMap;
         public readonly int SidebarWidth;
         internal const int SidebarBaseTop = 510, SidebarLeftBaseEnd = 620, SidebarRightBaseStart = 758;
 
@@ -56,6 +57,10 @@ namespace Imp2Net.Graphics
             double menuScale = Math.Min(width / 800.0, height / 600.0);
             int mw = Round(800 * menuScale), mh = Round(600 * menuScale);
             Menu = new PixelRect((width - mw) / 2, (height - mh) / 2, (width - mw) / 2 + mw, (height - mh) / 2 + mh);
+            // The ocean view draws its original map as part of the fitted canvas.
+            GeometryPoint overviewStart = Forward(Menu, MenuSource, 10, 58);
+            GeometryPoint overviewEnd = Forward(Menu, MenuSource, 586, 570);
+            OverviewMap = new PixelRect(Round(overviewStart.X), Round(overviewStart.Y), Round(overviewEnd.X), Round(overviewEnd.Y));
         }
         static bool Finite(double x) { return !Double.IsNaN(x) && !Double.IsInfinity(x); }
         static int Round(double x) { return checked((int)Math.Round(x, MidpointRounding.AwayFromZero)); }

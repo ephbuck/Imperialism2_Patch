@@ -16,6 +16,13 @@ namespace Imp2Net
         [StructLayout(LayoutKind.Sequential)] struct WindowPosition { public IntPtr Window, InsertAfter; public int X, Y, Width, Height; public uint Flags; }
         [StructLayout(LayoutKind.Sequential)] struct MinMaxInfo { public Point Reserved, MaximumSize, MaximumPosition, MinimumTrack, MaximumTrack; }
         [StructLayout(LayoutKind.Sequential)] struct MonitorInfo { public int Size; public Rect Monitor,Work; public uint Flags; }
+        [StructLayout(LayoutKind.Sequential)] struct GuiThreadInfo
+        {
+            public int Size;
+            public uint Flags;
+            public IntPtr Active, Focus, Capture, MenuOwner, MoveSize, Caret;
+            public Rect CaretBounds;
+        }
 
         const uint Srccopy = 0x00CC0020, WindowStyle = 0x00CF0000, Visible = 0x10000000, Child = 0x40000000;
         const uint ClipChildren = 0x02000000, ClipSiblings = 0x04000000;
@@ -23,6 +30,11 @@ namespace Imp2Net
         const uint NoSize = 1, NoMove = 2, NoZOrder = 4, NoActivate = 0x10, FrameChanged = 0x20;
         static IntPtr gameWindow, viewWindow, gameProcedure, viewProcedure;
         static IntPtr uiDc, uiBitmap, uiOldBitmap, mapDc, mapBitmap, mapOldBitmap;
+        static IntPtr scrollDc, scrollBitmap, scrollOldBitmap;
+        static long scrollStarted;
+        static Point scrollDelta;
+        static bool mapFrameUsesScrollCoverage;
+        const int MapScrollTimer = 0x7142;
         static IntPtr skinDc,skinBitmap,skinOldBitmap;
         static IntPtr backgroundDc,backgroundBitmap,backgroundOldBitmap;
         static IntPtr mapFrameArtDc, mapFrameArtBitmap, mapFrameArtOldBitmap;
@@ -35,8 +47,12 @@ namespace Imp2Net
         public static bool NativeBitmapCopy=true;
         static long bitmapCopies,bitmapFallbacks;
         static IntPtr frameDc,frameBitmap,frameOldBitmap;
-        static bool initialized, resizing, presenting, mapNeedsRedraw, presentQueued;
+        static bool initialized, resizing, presenting, mapNeedsRedraw, presentQueued, changingMapZoom;
         const uint PresentMessage=0x8033;
+        const uint MouseWheelMessage = 0x020a;
+        const int WheelDelta = 120, MouseButtonMask = 0x0073;
+        static int wheelRemainder;
+        static int uiMouseButtons, uiMouseDispatchDepth;
         [ThreadStatic] static int mapDepth;
         static int requestedWidth = 1280, requestedHeight = 900;
         static double requestedUiScale = 1, sidebarFraction = .20, dpiScale = 1;
@@ -47,6 +63,7 @@ namespace Imp2Net
         static long mapReadyGeneration=-1;
         static readonly Queue<double> presentTimes=new Queue<double>();
         public static HdLayout Layout { get; private set; }
+        internal static int MapZoomLevel { get; private set; }
         static readonly List<Delegate> pinned = new List<Delegate>();
         static readonly List<KeyValuePair<IntPtr, IntPtr>> installed = new List<KeyValuePair<IntPtr, IntPtr>>();
         static readonly Dictionary<IntPtr, Rect> menuEdits = new Dictionary<IntPtr, Rect>();
@@ -59,13 +76,14 @@ namespace Imp2Net
         public static bool InsideMapDraw { get { return mapDepth > 0; } }
         public static Func<bool> MapActive;
         internal static Action RenderMapAnimations;
+        internal static Action<int, int> MapZoomChanged;
         public static Action<int, int> SizeChanged;
         public static Action RenderMap;
         // The callback receives physical, unscaled coordinates. Native map input
         // must not be clamped to the legacy 800x600 root hit-test rectangle.
         public static Func<uint, IntPtr, int, int, bool> MapMouseMessage;
         public static Func<int, int, Point?> MapCursorToProxy;
-        static WindowedMapBridge() { ClientWidth = 800; ClientHeight = 600; Layout = new HdLayout(800,600,1,1,.2,0); }
+        static WindowedMapBridge() { ClientWidth = 800; ClientHeight = 600; Layout = new HdLayout(800,600,1,1,.2,0); MapZoomLevel = MapZoomGeometry.Native; }
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate IntPtr CreateDelegate(uint exStyle, IntPtr cls, IntPtr title, uint style, int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr param);
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate bool PositionDelegate(IntPtr window, IntPtr after, int x, int y, int w, int h, uint flags);
@@ -111,10 +129,14 @@ namespace Imp2Net
         [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr window);
         [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr window, IntPtr dc);
         [DllImport("user32.dll")] static extern bool InvalidateRect(IntPtr window, IntPtr rect, bool erase);
+        [DllImport("user32.dll")] static extern bool UpdateWindow(IntPtr window);
         [DllImport("user32.dll")] static extern bool PostMessageA(IntPtr window,uint message,IntPtr wp,IntPtr lp);
+        [DllImport("user32.dll")] static extern UIntPtr SetTimer(IntPtr window, UIntPtr id, uint milliseconds, IntPtr callback);
+        [DllImport("user32.dll")] static extern bool KillTimer(IntPtr window, UIntPtr id);
         [DllImport("user32.dll")] static extern bool ScreenToClient(IntPtr window, ref Point point);
         [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr window, ref Point point);
         [DllImport("user32.dll")] static extern bool GetCursorPos(out Point point);
+        [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint threadId, ref GuiThreadInfo info);
         [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr context);
         [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr window);
         [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr window,uint flags);
@@ -568,6 +590,7 @@ namespace Imp2Net
                     throw;
                 }
                 ReleaseBacking(ref mapDc, ref mapBitmap, ref mapOldBitmap);
+                ReleaseScrollBacking();
                 ReleaseBacking(ref frameDc,ref frameBitmap,ref frameOldBitmap);
                 ReleaseBacking(ref backgroundDc,ref backgroundBitmap,ref backgroundOldBitmap);
                 if(nativeCopyDc!=IntPtr.Zero){DeleteDC(nativeCopyDc);nativeCopyDc=IntPtr.Zero;}
@@ -583,10 +606,15 @@ namespace Imp2Net
             return mapDepth > 0 ? mapDc : uiDc;
         }
         public static void BeginMapDraw() { ++mapDepth; }
-        public static void MapFrameReady() { mapReadyGeneration=Layout.Generation;mapNeedsRedraw=false; }
+        public static void MapFrameReady(bool scrollCoverage = false)
+        {
+            mapReadyGeneration = Layout.Generation;
+            mapNeedsRedraw = false;
+            mapFrameUsesScrollCoverage = scrollCoverage || IsMapScrolling;
+        }
         static void EnsureMapFrame()
         {
-            if(!resizing && Active && RenderMap!=null && (mapNeedsRedraw || mapReadyGeneration!=Layout.Generation))
+            if(!resizing && !changingMapZoom && Active && RenderMap!=null && (mapNeedsRedraw || mapReadyGeneration!=Layout.Generation))
             { mapNeedsRedraw=false;RenderMap(); }
         }
         public static void EndMapDraw(bool requestPresent = true)
@@ -606,17 +634,20 @@ namespace Imp2Net
             if (mapDc != IntPtr.Zero) BitBlt(mapDc, x, y, width, height, sourceDc, sx, sy, Srccopy);
             if (mapDepth == 0) RequestPresent();
         }
-        public static void PresentNativeMapDib(IntPtr bits, IntPtr bitmapInfo, int sx, int sy, int width, int height, int x, int y)
+        public static void PresentNativeMapDib(IntPtr bits, IntPtr bitmapInfo, int sx, int sy, int width, int height, int x, int y, bool scrollCoverage = false)
         {
             EnsureBacking();
             int bitmapHeight = Marshal.ReadInt32(bitmapInfo, 8);
             // StretchDIBits measures its source Y from the lower edge even for
             // a top-down DIB. The callers use top-left bitmap coordinates.
             int sourceY = Math.Abs(bitmapHeight) - sy - height;
-            if (mapDc != IntPtr.Zero) StretchDIBits(mapDc, x, y, width, height, sx, sourceY, width, height, bits, bitmapInfo, 0, Srccopy);
+            IntPtr destination = scrollCoverage ? scrollDc : mapDc;
+            if (scrollCoverage) { x += MapScrollGeometry.Guard - 10; y += MapScrollGeometry.Guard - 58; }
+            if (destination != IntPtr.Zero) StretchDIBits(destination, x, y, width, height, sx, sourceY, width, height, bits, bitmapInfo, 0, Srccopy);
+            if (scrollCoverage) CopyScrollCenter();
             if (mapDepth == 0) RequestPresent();
         }
-        public static bool PresentNativeMapBitmap(IntPtr bitmap,int sx,int sy,int width,int height,int x,int y)
+        public static bool PresentNativeMapBitmap(IntPtr bitmap,int sx,int sy,int width,int height,int x,int y,bool scrollCoverage = false)
         {
             EnsureBacking();
             if(!NativeBitmapCopy || bitmap==IntPtr.Zero || mapDc==IntPtr.Zero){bitmapFallbacks++;return false;}
@@ -627,10 +658,58 @@ namespace Imp2Net
             IntPtr previous=SelectObject(nativeCopyDc,bitmap);
             if(previous==IntPtr.Zero || previous==new IntPtr(-1)){bitmapFallbacks++;return false;}
             bool copied;
-            try {copied=BitBlt(mapDc,x,y,width,height,nativeCopyDc,sx,sy,Srccopy);if(copied)copied=GdiFlush();}
+            IntPtr destination = scrollCoverage ? scrollDc : mapDc;
+            if (scrollCoverage) { x += MapScrollGeometry.Guard - 10; y += MapScrollGeometry.Guard - 58; }
+            try {copied=BitBlt(destination,x,y,width,height,nativeCopyDc,sx,sy,Srccopy);if(copied)copied=GdiFlush();}
             finally {SelectObject(nativeCopyDc,previous);}
-            if(copied){bitmapCopies++;if(mapDepth==0)RequestPresent();}else bitmapFallbacks++;
+            if(copied){if(scrollCoverage)CopyScrollCenter();bitmapCopies++;if(mapDepth==0)RequestPresent();}else bitmapFallbacks++;
             return copied;
+        }
+        static void CopyScrollCenter()
+        {
+            int width = MapZoomGeometry.NativeExtent(Layout.Map.Width, MapZoomLevel);
+            int height = MapZoomGeometry.NativeExtent(Layout.Map.Height, MapZoomLevel);
+            BitBlt(mapDc, 10, 58, width, height, scrollDc, MapScrollGeometry.Guard, MapScrollGeometry.Guard, Srccopy);
+        }
+
+        internal static bool IsMapScrolling { get { return scrollStarted != 0; } }
+        internal static bool PrepareMapScroll()
+        {
+            if (viewWindow == IntPtr.Zero || mapDc == IntPtr.Zero || mapNeedsRedraw || resizing || changingMapZoom ||
+                mapReadyGeneration != Layout.Generation || InsideMapDraw) return false;
+            if (scrollDc == IntPtr.Zero)
+                MakeBacking(mapDc, Layout.Map.Width + 2 * MapScrollGeometry.Guard, Layout.Map.Height + 2 * MapScrollGeometry.Guard,
+                    out scrollDc, out scrollBitmap, out scrollOldBitmap);
+            return true;
+        }
+        internal static void AnimateMapScroll(int dx, int dy)
+        {
+            // Until a new frame is published, a click still sees the old camera.
+            NativeMapInput.SetDisplayedScrollOffset(MapScrollGeometry.DisplayOffset(dx, MapZoomLevel), MapScrollGeometry.DisplayOffset(dy, MapZoomLevel));
+            if (SetTimer(viewWindow, (UIntPtr)MapScrollTimer, 16, IntPtr.Zero) != UIntPtr.Zero)
+            {
+                scrollDelta = new Point { X = dx, Y = dy };
+                scrollStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+            }
+            RequestPresent();
+        }
+        internal static void CancelMapScroll()
+        {
+            if (scrollStarted == 0) return;
+            scrollStarted = 0;
+            KillTimer(viewWindow, (UIntPtr)MapScrollTimer);
+        }
+        static void ReleaseScrollBacking()
+        {
+            CancelMapScroll();
+            NativeMapInput.SetDisplayedScrollOffset(0, 0);
+            ReleaseBacking(ref scrollDc, ref scrollBitmap, ref scrollOldBitmap);
+        }
+        static Point ScrollRemaining()
+        {
+            if (!IsMapScrolling) return new Point();
+            double ms = (System.Diagnostics.Stopwatch.GetTimestamp() - scrollStarted) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+            return new Point { X = MapScrollGeometry.RemainingPixels(scrollDelta.X, ms), Y = MapScrollGeometry.RemainingPixels(scrollDelta.Y, ms) };
         }
         static byte[] ReadGamePicture(string gameDirectory, string resource, int pictureId, int width, int height, int depth)
         {
@@ -735,9 +814,9 @@ namespace Imp2Net
             foreach (Point pixel in matte) SetPixelV(dc, pixel.X, pixel.Y, MapFrameTransparency);
         }
         internal static bool UsesLegacyMapFrame(HdLayout layout)
-        { return layout.Width == 800 && layout.Height == 600; }
+        { return layout.Width == 800 && layout.Height == 600 && MapZoomLevel == MapZoomGeometry.Native; }
         static bool HasScaledMapFrame(HdLayout layout)
-        { return mapFrameArtDc != IntPtr.Zero && !UsesLegacyMapFrame(layout); }
+        { return mapFrameArtDc != IntPtr.Zero && (!UsesLegacyMapFrame(layout) || mapFrameUsesScrollCoverage); }
         static void DrawMapFrameArt(IntPtr dc, HdLayout layout)
         {
             PixelRect map = layout.Map;
@@ -901,7 +980,7 @@ namespace Imp2Net
 
         public static void Present()
         {
-            if (presenting || mapDepth>0 || viewWindow == IntPtr.Zero || uiDc == IntPtr.Zero || mapDc == IntPtr.Zero) return;
+            if (presenting || changingMapZoom || NativeMapRenderer.InsideNativeCameraMove || mapDepth>0 || viewWindow == IntPtr.Zero || uiDc == IntPtr.Zero || mapDc == IntPtr.Zero) return;
             presenting = true;
             long started=System.Diagnostics.Stopwatch.GetTimestamp();
             IntPtr dc = GetDC(viewWindow);
@@ -929,7 +1008,8 @@ namespace Imp2Net
         internal static void PresentFrame(IntPtr destination,bool active)
         {
             if(frameDc==IntPtr.Zero) return;
-            ComposeFrame(frameDc,active);
+            Point scroll = active ? ScrollRemaining() : new Point();
+            ComposeFrameAt(frameDc, active, scroll);
             int saved = openPrompts.Count != 0 || (!active && menuEdits.Count != 0) ? SaveDC(destination) : 0;
             try
             {
@@ -940,6 +1020,8 @@ namespace Imp2Net
                 }
                 if(!BitBlt(destination,0,0,ClientWidth,ClientHeight,frameDc,0,0,Srccopy))
                     throw new System.ComponentModel.Win32Exception();
+                NativeMapInput.SetDisplayedScrollOffset(MapScrollGeometry.DisplayOffset(scroll.X, MapZoomLevel), MapScrollGeometry.DisplayOffset(scroll.Y, MapZoomLevel));
+                if (scroll.X == 0 && scroll.Y == 0) CancelMapScroll();
             }
             finally { if (saved != 0) RestoreDC(destination, saved); }
         }
@@ -958,6 +1040,9 @@ namespace Imp2Net
         // Kept separate from GetDC/ReleaseDC so the real GDI compositor can be
         // checked against synthetic source pixels without starting the game.
         internal static void ComposeFrame(IntPtr dc,bool active)
+        { ComposeFrameAt(dc, active, active ? ScrollRemaining() : new Point()); }
+
+        static void ComposeFrameAt(IntPtr dc, bool active, Point scroll)
         {
                 int saved = SaveDC(dc);
                 try
@@ -972,10 +1057,8 @@ namespace Imp2Net
                             MakeBacking(dc,ClientWidth,ClientHeight,out backgroundDc,out backgroundBitmap,out backgroundOldBitmap);
                             DrawStaticBackground(backgroundDc,layout);
                         }
-                        // The map backing retains the native screen origin;
-                        // placement translates it, never scales the terrain.
-                        BitBlt(dc,map.Left,map.Top,map.Width,map.Height,mapDc,10,58,Srccopy);
                         SetStretchBltMode(dc,3); // COLORONCOLOR: deterministic bitmap UI scaling
+                        DrawMapBacking(dc, map, scroll);
                         if (HasScaledMapFrame(layout)) DrawMapFrameArt(dc, layout);
                         BitBlt(dc,0,0,map.Right,map.Top,backgroundDc,0,0,Srccopy);
                         BitBlt(dc,0,map.Bottom,map.Right,ClientHeight-map.Bottom,backgroundDc,0,map.Bottom,Srccopy);
@@ -992,6 +1075,40 @@ namespace Imp2Net
                     }
                 }
                 finally { RestoreDC(dc, saved); }
+        }
+        static void DrawMapBacking(IntPtr dc, PixelRect map, Point scroll)
+        {
+            int zoom = MapZoomLevel;
+            bool scrolling = scroll.X != 0 || scroll.Y != 0;
+            if (!scrolling && zoom == MapZoomGeometry.Native)
+            {
+                BitBlt(dc, map.Left, map.Top, map.Width, map.Height, mapDc, 10, 58, Srccopy);
+                return;
+            }
+
+            int width = MapZoomGeometry.NativeExtent(map.Width, zoom);
+            int height = MapZoomGeometry.NativeExtent(map.Height, zoom);
+            // An odd pane edge can cut through the last enlarged source pixel.
+            int saved = SaveDC(dc);
+            try
+            {
+                IntersectClipRect(dc, map.Left, map.Top, map.Right, map.Bottom);
+                int displayWidth = MapZoomGeometry.StretchedExtent(width, zoom), displayHeight = MapZoomGeometry.StretchedExtent(height, zoom);
+                if (scrolling)
+                {
+                    int x = MapScrollGeometry.Guard - scroll.X, y = MapScrollGeometry.Guard - scroll.Y;
+                    CopyMapLayer(dc, map.Left, map.Top, displayWidth, displayHeight, scrollDc, x, y, width, height);
+                }
+                int left = map.Left + MapScrollGeometry.DisplayOffset(scroll.X, zoom);
+                int top = map.Top + MapScrollGeometry.DisplayOffset(scroll.Y, zoom);
+                CopyMapLayer(dc, left, top, displayWidth, displayHeight, mapDc, 10, 58, width, height);
+            }
+            finally { RestoreDC(dc, saved); }
+        }
+        static void CopyMapLayer(IntPtr dc, int x, int y, int w, int h, IntPtr source, int sx, int sy, int sw, int sh)
+        {
+            if (w == sw && h == sh) BitBlt(dc, x, y, w, h, source, sx, sy, Srccopy);
+            else StretchBlt(dc, x, y, w, h, source, sx, sy, sw, sh, Srccopy);
         }
         static void DrawStaticBackground(IntPtr dc,HdLayout layout)
         {
@@ -1117,8 +1234,29 @@ namespace Imp2Net
             // Native sliders and scroll controls poll ScreenToClient while a
             // button handler blocks. A hidden map must not supply its proxy to
             // transport, production, trade or research tracking loops.
-            Point? proxy=map && MapCursorToProxy!=null ? MapCursorToProxy(point.X,point.Y) : null;
+            Point? proxy=map && !UiTracksPointer && MapCursorToProxy!=null ? MapCursorToProxy(point.X,point.Y) : null;
             return proxy.HasValue ? proxy.Value : PhysicalToLogical(point,map);
+        }
+        static bool UiTracksPointer { get { return uiMouseButtons != 0 || uiMouseDispatchDepth != 0; } }
+        internal static bool WindowTracksPointer(uint flags, IntPtr capture)
+        {
+            const uint menuOrWindowTracking = 0x02 | 0x04 | 0x08 | 0x10;
+            return capture != IntPtr.Zero || (flags & menuOrWindowTracking) != 0;
+        }
+        internal static bool EdgeScrollInputBlocked()
+        {
+            if (UiTracksPointer || NativeMapInput.IsTrackingPointer || openPrompts.Count != 0) return true;
+            GuiThreadInfo info = new GuiThreadInfo { Size = Marshal.SizeOf(typeof(GuiThreadInfo)) };
+            return GetGUIThreadInfo(0, ref info) && WindowTracksPointer(info.Flags, info.Capture);
+        }
+        static void ResetPointerTracking(uint message)
+        {
+            if (message != 0x1f && message != 0x215 && message != 0x08 && message != 0x211 && message != 0x212) return;
+            // Cancel mode, capture changes, focus changes, and menu entry/exit
+            // all end the previous edge hover. Capture can also end without WM_*BUTTONUP.
+            uiMouseButtons = 0;
+            NativeMapInput.CancelPointerTracking();
+            NativeMapRenderer.ResetEdgeHover();
         }
         public static Point GetPhysicalCursor()
         {
@@ -1132,22 +1270,58 @@ namespace Imp2Net
             if (window == viewWindow) point = LogicalToPhysical(point, Active);
             return ClientToScreen(window, ref point);
         }
+        internal static bool HandleMapWheelMessage(IntPtr wp, IntPtr lp)
+        {
+            // WM_MOUSEWHEEL supplies screen coordinates even when sent to the parent.
+            if (viewWindow == IntPtr.Zero || (wp.ToInt32() & MouseButtonMask) != 0) return false;
+            Point cursor = new Point { X = unchecked((short)lp.ToInt32()), Y = unchecked((short)(lp.ToInt32() >> 16)) };
+            if (!ScreenToClient(viewWindow, ref cursor)) return false;
+            PixelRect map = Layout.Map;
+            if (resizing || changingMapZoom || InsideMapDraw || NativeMapInput.IsDispatching || UiTracksPointer || openPrompts.Count != 0 ||
+                MapZoomChanged == null || !Active || !map.Contains(cursor.X, cursor.Y))
+            {
+                wheelRemainder = 0;
+                return false;
+            }
+
+            int delta = unchecked((short)(wp.ToInt32() >> 16));
+            wheelRemainder += delta;
+            int steps = wheelRemainder / WheelDelta;
+            wheelRemainder %= WheelDelta;
+            int previous = MapZoomLevel;
+            int next = Math.Max(MapZoomGeometry.Native, Math.Min(MapZoomGeometry.Maximum, previous + steps));
+            if ((next == MapZoomGeometry.Native && wheelRemainder < 0) ||
+                (next == MapZoomGeometry.Maximum && wheelRemainder > 0)) wheelRemainder = 0;
+            if (next == previous) return true;
+
+            changingMapZoom = true;
+            try
+            {
+                CancelMapScroll();
+                MapZoomLevel = next;
+                int x = cursor.X - map.Left, y = cursor.Y - map.Top;
+                NativeMapInput.Point offset = NativeMapInput.DisplayedScrollOffset;
+                MapZoomChanged(MapZoomGeometry.SourcePixel(x - offset.X, map.Width, previous) - MapZoomGeometry.SourcePixel(x, map.Width, next),
+                    MapZoomGeometry.SourcePixel(y - offset.Y, map.Height, previous) - MapZoomGeometry.SourcePixel(y, map.Height, next));
+                mapNeedsRedraw = true;
+            }
+            finally { changingMapZoom = false; }
+            // Process the native camera's invalidation before queued presents
+            // can draw the map independently of WM_PAINT.
+            InvalidateRect(viewWindow, IntPtr.Zero, false);
+            UpdateWindow(viewWindow);
+            return true;
+        }
         static IntPtr ViewProcedure(IntPtr window, uint message, IntPtr wp, IntPtr lp)
         {
             TrackChildDestruction(message, wp, lp);
+            ResetPointerTracking(message);
             if(message==PresentMessage) { presentQueued=false; Present(); return IntPtr.Zero; }
+            if (message == 0x113 && wp.ToInt32() == MapScrollTimer) { Present(); return IntPtr.Zero; }
             if(HandleHotkey(message,wp,lp)) return IntPtr.Zero;
+            if (message == MouseWheelMessage && HandleMapWheelMessage(wp, lp)) return IntPtr.Zero;
             if (message >= 0x200 && message <= 0x209)
-            {
-                EnsureMapFrame();
-                Point p = new Point { X = unchecked((short)lp.ToInt32()), Y = unchecked((short)(lp.ToInt32() >> 16)) };
-                bool map = Active;
-                // Let the native-input owner finish captures even when the
-                // pointer is dragged over UI or outside the map rectangle.
-                if (map && MapMouseMessage != null && MapMouseMessage(message, wp, p.X, p.Y)) return IntPtr.Zero;
-                p = PhysicalToLogical(p, map);
-                lp = new IntPtr((p.Y << 16) | (p.X & 0xffff));
-            }
+                return DispatchViewMouse(window, message, wp, lp);
             // Erase can arrive inside native BeginPaint, before its UI update
             // has completed. The completed WM_PAINT frame covers the client.
             if (message == 0x14) return new IntPtr(1); // WM_ERASEBKGND
@@ -1156,10 +1330,42 @@ namespace Imp2Net
             {
                 // Native BeginPaint has validated the update region. Complete
                 // any geometry transition on the same game thread afterward.
-                if (mapNeedsRedraw && Active && RenderMap != null) { mapNeedsRedraw = false; RenderMap(); }
+                EnsureMapFrame();
                 Present();
             }
             return result;
+        }
+        static IntPtr DispatchViewMouse(IntPtr window, uint message, IntPtr wp, IntPtr lp)
+        {
+            EnsureMapFrame();
+            Point point = new Point { X = unchecked((short)lp.ToInt32()), Y = unchecked((short)(lp.ToInt32() >> 16)) };
+            bool map = Active;
+            int down = NativeMapInput.ButtonPressed(message);
+            int up = NativeMapInput.ButtonReleased(message);
+            // Some native tracking loops consume the release themselves. Use
+            // the current flags and treat every new press as a fresh gesture.
+            int held = (NativeMapInput.ReportedButtons(wp.ToInt32()) | up) & ~down;
+            uiMouseButtons &= held;
+            NativeMapInput.KeepPointerButtons(held);
+            if (down != 0) NativeMapRenderer.ResetEdgeHover();
+            // The view that received the initial press owns the gesture until
+            // release, including nested native mouse polling across the seam.
+            if (map && !UiTracksPointer && MapMouseMessage != null && MapMouseMessage(message, wp, point.X, point.Y))
+                return IntPtr.Zero;
+
+            uiMouseButtons |= down;
+            bool tracking = UiTracksPointer;
+            if (tracking) uiMouseDispatchDepth++;
+            try
+            {
+                Point logical = PhysicalToLogical(point, map);
+                return CallWindowProcA(viewProcedure, window, message, wp, new IntPtr((logical.Y << 16) | (logical.X & 0xffff)));
+            }
+            finally
+            {
+                if (tracking) uiMouseDispatchDepth--;
+                uiMouseButtons &= ~up;
+            }
         }
         static void CaptureDiagnostics()
         {
@@ -1190,7 +1396,9 @@ namespace Imp2Net
         static IntPtr GameProcedure(IntPtr window, uint message, IntPtr wp, IntPtr lp)
         {
             TrackChildDestruction(message, wp, lp);
+            ResetPointerTracking(message);
             if(HandleHotkey(message,wp,lp)) return IntPtr.Zero;
+            if (message == MouseWheelMessage && HandleMapWheelMessage(wp, lp)) return IntPtr.Zero;
             WindowPosition incoming = new WindowPosition();
             bool preservePosition = message == 0x46 && lp != IntPtr.Zero;
             if (preservePosition) incoming = (WindowPosition)Marshal.PtrToStructure(lp, typeof(WindowPosition));
@@ -1216,6 +1424,7 @@ namespace Imp2Net
                 menuEdits.Clear();
                 UiTextRenderer.Release();
                 ReleaseBacking(ref mapDc, ref mapBitmap, ref mapOldBitmap);
+                ReleaseScrollBacking();
                 ReleaseBacking(ref uiDc, ref uiBitmap, ref uiOldBitmap);
                 ReleaseMapSkin();
                 ReleaseMapFrameArt();

@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Runtime.InteropServices;
 using Imp2Net;
+using Imp2Net.Graphics;
 class TestNativeMapEdges
 {
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int Classify(int x,int y,int width,int height);
@@ -55,6 +56,8 @@ class TestNativeMapEdges
                     NativeMapInput.Point edge=NativeMapInput.EdgeScrollPoint(points[p,0],points[p,1],nativeWidth,nativeHeight);
                     int result=edge.X<=-200 || edge.Y<=-200 ? -1 : classify(edge.X,edge.Y,nativeWidth,nativeHeight);
                     if(result!=points[p,2])throw new Exception("Native edge direction mismatch at layout "+layout+" point "+p+": "+result);
+                    if (NativeMapInput.EdgeDirection(edge, nativeWidth, nativeHeight) != Math.Max(0, result))
+                        throw new Exception("Edge hover sees a different direction than the game.");
                     checks++;
                 }
             }
@@ -71,9 +74,36 @@ class TestNativeMapEdges
                 var moving=NativeMapInput.LimitVerticalEdge(new NativeMapInput.Point{X=x,Y=0},nativeHeight,64,visibleHeight);
                 if(classify(moving.X,moving.Y,576,nativeHeight)!=(horizontal|1))throw new Exception("Legal northward movement suppressed");checks++;
             }
+            NativeMapInput.SetEdgeScrollMargin(32);
+            int[,] overviewLayouts = { {800,600,10,58,586,570}, {1280,900,55,87,919,855},
+                {2560,1080,578,104,1615,1026}, {1200,1100,15,187,879,955} };
+            for (int i = 0; i < overviewLayouts.GetLength(0); i++)
+            {
+                var layout = new HdLayout(overviewLayouts[i,0], overviewLayouts[i,1], 1, 1, .2, 0);
+                int left = overviewLayouts[i,2], top = overviewLayouts[i,3], right = overviewLayouts[i,4], bottom = overviewLayouts[i,5];
+                int midX = (left + right) / 2, midY = (top + bottom) / 2;
+                int[,] points = { {left,midY,8}, {right-32,midY,4}, {right-33,midY,0}, {midX,top,1},
+                    {midX,bottom-1,2}, {right-1,bottom-1,6}, {left-1,midY,-1}, {right,midY,-1},
+                    {midX,top-1,-1}, {midX,bottom,-1}, {layout.Menu.Right-1,midY,-1} };
+                for (int p = 0; p < points.GetLength(0); p++)
+                {
+                    NativeMapInput.Point edge = NativeMapInput.EdgeScrollPoint(layout.OverviewMap, points[p,0], points[p,1], 800, 600);
+                    int result = edge.X <= -200 || edge.Y <= -200 ? -1 : classify(edge.X, edge.Y, 800, 600);
+                    if (result != points[p,2]) throw new Exception("Ocean overview direction mismatch at layout " + i + " point " + p);
+                    checks++;
+                }
+            }
             NativeMapInput.SetEdgeScrollMargin(999);if(NativeMapInput.EdgeScrollMargin!=128)throw new Exception("Edge margin maximum missing");checks++;
             NativeMapInput.Clear();
             if(NativeMapInput.EdgeScrollPoint(40,200,800,600).X!=-1000)throw new Exception("Inactive map can scroll");checks++;
+            var hover = new EdgeScrollDwell();
+            if (hover.IsReady(4, 100) || hover.IsReady(4, 219) || !hover.IsReady(4, 220))
+                throw new Exception("A right-edge hover starts only after the dwell interval.");
+            if (hover.IsReady(0, 221) || hover.IsReady(4, 800) || !hover.IsReady(4, 920))
+                throw new Exception("UI ownership must clear the previous edge dwell.");
+            if (hover.IsReady(6, 921) || !hover.IsReady(6, 1041))
+                throw new Exception("Changing to a diagonal edge must establish a new dwell.");
+            checks += 8;
             Console.WriteLine("PASS: {0} HD edge-scroll checks using the original native direction instructions.",checks);
         }
         finally { VirtualFree(code,UIntPtr.Zero,0x8000); }

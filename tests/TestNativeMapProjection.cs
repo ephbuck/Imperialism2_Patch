@@ -53,6 +53,33 @@ class TestNativeMapProjection
         FieldInfo field = typeof(NativeMapRenderer).GetField(fieldName, StaticPrivate);
         field.SetValue(null, Delegate.CreateDelegate(field.FieldType, typeof(TestNativeMapProjection).GetMethod(method, StaticPrivate)));
     }
+    static int previewCopies;
+    static void RecordPreviewCopy(IntPtr source, IntPtr destination, IntPtr sourceRect, IntPtr destinationRect, int mode, IntPtr mask)
+    {
+        previewCopies++;
+    }
+    static int CheckTerrainPreviewCopy(byte[] file)
+    {
+        int site = NativeMapRenderer.TerrainPreviewCopySite;
+        CompareBytes(file, site, NativePatch.Branch(0xe8, site, NativeMapRenderer.CopyBitsTarget));
+        BindRendererCallback("originalCopy", "RecordPreviewCopy");
+        var copy = (Delegate)typeof(NativeMapRenderer).GetField("terrainPreviewCopyHook", StaticPrivate).GetValue(null);
+        IntPtr area = Marshal.AllocHGlobal(16);
+        try
+        {
+            int[,] cases = { { -64, 0, 0 }, { 0, -64, 0 }, { 0, 0, 1 }, { 3840, 0, 2 } };
+            for (int i = 0; i < cases.GetLength(0); i++)
+            {
+                int left = cases[i, 0], top = cases[i, 1];
+                Marshal.StructureToPtr(new NativeMapRenderer.Rect { Left = left, Top = top, Right = left + 64, Bottom = top + 64 }, area, false);
+                copy.DynamicInvoke(IntPtr.Zero, IntPtr.Zero, area, IntPtr.Zero, 0, IntPtr.Zero);
+                if (previewCopies != cases[i, 2])
+                    throw new Exception("Terrain preview copy did not respect its source atlas origin.");
+            }
+            return 5;
+        }
+        finally { Marshal.FreeHGlobal(area); }
+    }
     static int CheckMapAnimations(IntPtr map, IntPtr clipFixture)
     {
         BindRendererCallback("originalDraw", "RecordAnimation");
@@ -300,15 +327,17 @@ class TestNativeMapProjection
         CompareBytes(file, 0x40104b, NativePatch.Branch(0xe9, 0x40104b, 0x4b9ec0));
         Marshal.Copy(file, NativeOffset(file, cameraAddress, length), routine, length);
 
-        IntPtr cells = Marshal.AllocHGlobal(12), world = Marshal.AllocHGlobal(0x7e05);
+        IntPtr cells = Marshal.AllocHGlobal(12), world = Marshal.AllocHGlobal(0x7e05), vtable = Marshal.AllocHGlobal(0x21c);
         FieldInfo camera = typeof(NativeMapRenderer).GetField("baseCamera", StaticPrivate);
         FieldInfo viewportHeight = typeof(NativeMapRenderer).GetField("height", StaticPrivate);
         object previousHeight = viewportHeight.GetValue(null), previousCamera = camera.GetValue(null);
-        int moves = 0, spriteY = 300;
+        IntPtr previousVtable = Marshal.ReadIntPtr(map);
+        int moves = 0, spriteX = 300, spriteY = 300;
         NativeMapRenderer.Rect retained = new NativeMapRenderer.Rect();
         MoveAnimations move = delegate(IntPtr animator, int dx, int dy, NativeMapRenderer.Rect visible)
         {
-            if (animator != cells || dx != 0) throw new Exception("Resize changed the animation owner or horizontal camera location.");
+            if (animator != cells) throw new Exception("Camera change reached the wrong animator.");
+            spriteX += dx;
             spriteY += dy;
             retained = visible;
             moves++;
@@ -360,15 +389,41 @@ class TestNativeMapProjection
             spriteY = 300;
             resize(1500, 36);
             resize(1783, 32);
-            if (moves != 3 || spriteY != 300 + 7 * 64) throw new Exception("Dragging and maximizing disagree on the final animation position.");
-            return 6;
+            if (moves != 3 || spriteX != 300 || spriteY != 300 + 7 * 64)
+                throw new Exception("Dragging and maximizing disagree on the final animation position.");
+
+            // Exercise wheel recentering through the real native virtual setter.
+            const int zoomWidth = 507, zoomHeight = 399, zoomLastRow = (3840 - zoomHeight) / 64;
+            Marshal.WriteInt32(cells, 4, zoomWidth / 64);
+            Marshal.WriteByte(routine, 0x6e, zoomLastRow);
+            Marshal.WriteInt32(routine, 0x72, zoomLastRow);
+            Marshal.WriteInt32(routine, 0xea, zoomWidth + 64);
+            Marshal.WriteInt32(routine, 0xef, zoomHeight + 64);
+            Marshal.WriteIntPtr(vtable, 0x218, routine);
+            Marshal.WriteIntPtr(map, vtable);
+            Marshal.WriteInt32(map, 0x68, 36 * 64);
+            spriteX = spriteY = 300;
+            NativeMapRenderer.MoveCameraForZoom(map, 101, 70);
+            if (moves != 4 || Marshal.ReadInt32(map, 0x64) != 32 * 64 || Marshal.ReadInt32(map, 0x68) != 37 * 64 ||
+                spriteX != 172 || spriteY != 236 || retained.Right != zoomWidth + 64 || retained.Bottom != zoomHeight + 64)
+                throw new Exception(String.Format("Wheel zoom expected four moves, camera (2048,2368), sprite (172,236), and retention (571,463). Got {0}, ({1},{2}), ({3},{4}), ({5},{6}).",
+                    moves, Marshal.ReadInt32(map, 0x64), Marshal.ReadInt32(map, 0x68), spriteX, spriteY, retained.Right, retained.Bottom));
+
+            Marshal.WriteInt32(map, 0x64, 107 * 64);
+            Marshal.WriteInt32(map, 0x68, zoomLastRow * 64);
+            NativeMapRenderer.MoveCameraForZoom(map, 65, 128);
+            if (moves != 5 || Marshal.ReadInt32(map, 0x64) != 0 || Marshal.ReadInt32(map, 0x68) != zoomLastRow * 64)
+                throw new Exception("Wheel zoom bypassed native world wrapping or the southern camera limit.");
+            return 8;
         }
         finally
         {
             camera.SetValue(null, previousCamera);
             viewportHeight.SetValue(null, previousHeight);
+            Marshal.WriteIntPtr(map, previousVtable);
             Marshal.FreeHGlobal(world);
             Marshal.FreeHGlobal(cells);
+            Marshal.FreeHGlobal(vtable);
             GC.KeepAlive(move);
         }
     }
@@ -389,6 +444,7 @@ class TestNativeMapProjection
             FieldInfo field=typeof(NativeMapRenderer).GetField("project",BindingFlags.NonPublic|BindingFlags.Static);
             field.SetValue(null,Marshal.GetDelegateForFunctionPointer(code,field.FieldType));
             int checks=CheckCapitalCamera();
+            checks += CheckTerrainPreviewCopy(file);
             CheckCapitalCameraCall(IntPtr.Add(code, 768),map);checks++;
             Marshal.WriteInt32(map,0x34,576);Marshal.WriteInt32(map,0x38,512);
             typeof(NativeMapRenderer).GetField("width",BindingFlags.NonPublic|BindingFlags.Static).SetValue(null,1518);
@@ -430,7 +486,7 @@ class TestNativeMapProjection
                 typeof(NativeMapRenderer).GetField("active",BindingFlags.NonPublic|BindingFlags.Static).SetValue(null,map);
                 Marshal.WriteInt32(map,0x703900);NativeMapInput.SetActiveMap(map);NativeMapInput.SetMapBounds(18,104,1518,922);
                 Marshal.WriteInt32(map,0x24,10);Marshal.WriteInt32(map,0x28,58);
-                int[,] cases={{1535,104,1,799,0},{777,565,1,400,300},{1536,565,1,-1000,-1000},{1535,104,0,78,89}};
+                int[,] cases={{1535,104,1,-1000,-1000},{777,565,1,400,300},{1536,565,1,-1000,-1000},{1535,104,0,78,89}};
                 for(int i=0;i<cases.GetLength(0);i++) {
                     int px=cases[i,0],py=cases[i,1];edgeVisible=cases[i,2];
                     NativeMapInput.PhysicalCursor=delegate { return new NativeMapInput.Point {X=px,Y=py}; };
@@ -458,6 +514,8 @@ class TestNativeMapProjection
             }
             finally { NativePatch.Rollback();GC.KeepAlive(handler); }
             checks += CompareBytes(file, NativeMapRenderer.FlashSelectionAddress, NativeMapRenderer.FlashSelectionSignature);
+            foreach (int slot in NativeMapRenderer.ScrollMapSlots)
+                checks += CompareBytes(file, slot, BitConverter.GetBytes(NativeMapRenderer.ScrollMapTarget));
             checks += CompareBytes(file, NativeMapRenderer.SelectionClipSite, NativePatch.Branch(0xe8, NativeMapRenderer.SelectionClipSite, NativeMapRenderer.SelectionClipTarget));
             checks += CompareBytes(file, NativeMapRenderer.SelectionClipSite + 5, NativeMapRenderer.SelectionClipContinuation);
             foreach (int site in NativeMapRenderer.AnimationInvalidateSites)
@@ -482,7 +540,7 @@ class TestNativeMapProjection
             byte[] parkedCoordinate = BitConverter.GetBytes(NativeMapInput.ParkedMapCoordinate);
             checks += CompareBytes(file, 0x60ab70, new byte[] { 0xb8, parkedCoordinate[0], parkedCoordinate[1], parkedCoordinate[2], parkedCoordinate[3],
                 0xa3, 0xf8, 0x08, 0x76, 0x00, 0xa3, 0xfc, 0x08, 0x76, 0x00, 0xc3 });
-            Console.WriteLine("PASS: {0} native projection, resize animation alignment, camera bounds, edge, sea borders, map labels, zoom visibility, animation dispatch and minimap block ABI checks.",checks);return 0;
+            Console.WriteLine("PASS: {0} native projection, resize and wheel camera alignment, edge, sea borders, map labels, zoom visibility, animation dispatch and minimap block ABI checks.",checks);return 0;
         }
         finally { Marshal.FreeHGlobal(xy);Marshal.FreeHGlobal(map);if(code!=IntPtr.Zero)VirtualFree(code,UIntPtr.Zero,0x8000); }
     }

@@ -4,13 +4,13 @@ Updated November 20, 2026. This is an **opt-in implementation under gameplay val
 
 ## Implemented
 
-- Native-density expanded map: the game's 64-pixel terrain pitch and decoder remain authoritative. A larger map contains additional terrain, independently of UI scale.
+- Native-density expanded map at 1×. The mouse wheel zooms the detail map in 25% steps up to 2×. The native viewport shrinks as the map zooms, so the minimap marker and map hit-testing follow the area on screen.
 - One immutable `HdLayout` supplies map bounds, UI placement and inverse input mapping. The sidebar targets 20% of client width; the complete native controls must fit and the map retains at least 576x512 pixels. Effective scale combines automatic sizing, `UiScale` and reported Windows DPI, then limits to fit. The limit is logged explicitly.
 - Top status text and the bottom ribbon stay centered over the map. The top rail and sidebar filler use the untouched backdrop from picture 1031 in `Data/MapView.rsrc`, so the frame can extend without repeating live labels or controls. Continuous molding fills the width and the decorative ends stay at the outer edges. The sidebar keeps all four Explorer information rows together and extends the stone shafts down to the complete help and end-turn bases. The HD renderer reads picture 808 from the installed `Data/GWorld.rsrc` and caches its indexed artwork and transparency. The map-frame artwork scales with the adjoining trim, and the right-edge ornaments follow their original sidebar rows during resize.
 - Bounded 110-slot streaming cache, exact tile ownership checks at all four recovered selection/background readers, and on-demand native terrain regeneration after eviction. The inline native object and signed-byte slot format are unchanged.
-- Native camera/clipping/minimap/retention dimensions use the map viewport. Map input uses native pixels; pane input uses the inverse of the displayed pane rectangle. Live tracking uses the real cursor rather than a clamped legacy position.
+- Native camera, clipping, minimap, and animation retention dimensions use the map viewport. Map input converts the displayed point to a native map pixel. Live tracking uses the real cursor rather than a clamped legacy position.
 - Expanded native map bounds are scoped to drawing and related rendering operations. Outside that scope, the native root retains its original map bounds so sidebar and minimap clicks reach their controls.
-- Native autoscroll uses a configurable band inside each physical map edge, including diagonal corner scrolling. Its default and tracked configuration are 128 pixels at the user's request. Only its temporary boundary-test point is adapted; the original focus/modal guards, direction flags, throttle, camera movement and limits remain in place. UI panes and positions outside the map suppress autoscroll. Idle pointer queries can obtain a map proxy without holding a button.
+- Edge scrolling starts after a 120 ms hover inside the configured band. The compositor slides between native camera positions over 100 ms. Map clicks follow the frame on screen, including at 2×. Menus and mouse capture pause edge scrolling, and sidebar controls keep their mouse gesture through release.
 - The native selected-unit flash draws to the HD map backing. Animation ticks that invalidate map tiles queue a bounded redraw on the game thread, including tiles beyond the original 576×512 viewport. When a larger window pushes the camera back inside the map, the native camera setter also moves the animation rectangles. The game still advances frames and alternates the selection phase on its own idle schedule. F9 diagnostics count animation redraws and selection flashes.
 - Sea-zone borders use the current map viewport when rejecting offscreen segments. The native sea-border pass still handles fog, world wrapping and line drawing.
 - Pointer decoding preserves the native fixed camera-origin point at `0x75C010`, even when native scrolling occurs inside a mouse dispatch. Replacing this internal origin with the pointer causes camera jumps; pointer-driven tile selection still uses physical map coordinates.
@@ -61,13 +61,14 @@ Borderless=0
 
 `MapTextScale=0` automatically raises map label sizes from 100% at an 800-pixel-wide client to 125% at 1920 pixels and above. Use a value from `1` to `1.5` for a fixed scale. `1` selects the original sizes and colors. Press F8 to reload the graphics settings.
 
-`EdgeScrollMargin` is the activation distance in physical map pixels (default 128, bounded to 8-128 and at most one quarter of the smaller map dimension). Reduce it for a narrower activation band. F8 reloads this setting; it does not extend scrolling over the UI controls.
+`EdgeScrollMargin` is the activation distance in physical map pixels (default 128, bounded to 8-128 and at most one quarter of the smaller map dimension). Reduce it for a narrower activation band. F8 reloads this setting.
 
 `NativeBitmapCopy` defaults to 1. Set it to 0 and press F8 to use the previous raw-DIB conversion path for diagnosis. Automatic fallback remains available if borrowing the native bitmap fails.
 
 - **F8:** reload the graphics section and apply its requested size/layout.
 - **F9:** save UI/map backing buffers, a composed frame PNG and geometry/performance counters in `hd-captures` beside the copied executable.
 - **F11:** switch between windowed and borderless presentation.
+- **Mouse wheel over the detail map:** scroll up to zoom in and down to return to 1×. The camera follows the pointer in the game's native tile-sized steps. The magnifying glass still opens the ocean overview.
 
 For legacy mode, close the copied game and rename `windowed-map.ini` to `windowed-map.disabled`, then restart. The startup thunk calls ordinary COM initialization and installs no graphics hooks. To restore installation files completely, close the game and copy the preserved `Imperialism II.exe.before-windowed-map` and `dplayx.dll.before-windowed-map` back over their corresponding files. Preserve the backups and saves.
 

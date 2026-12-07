@@ -25,6 +25,7 @@ class VerifyWindowBridge
     [DllImport("gdi32.dll", ExactSpelling = true)] static extern int GetObjectA(IntPtr handle, int size, IntPtr value);
     [DllImport("user32.dll")] static extern uint GetGuiResources(IntPtr process,uint flags);
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out WindowedMapBridge.Rect rect);
+    [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr window, ref WindowedMapBridge.Point point);
     [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr window);
     [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr window, IntPtr dc);
     [DllImport("user32.dll")] static extern bool DestroyWindow(IntPtr window);
@@ -35,6 +36,7 @@ class VerifyWindowBridge
     [DllImport("gdi32.dll")] static extern IntPtr CloseEnhMetaFile(IntPtr dc);
     [DllImport("gdi32.dll")] static extern bool DeleteEnhMetaFile(IntPtr metafile);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int MetaRecord(IntPtr dc,IntPtr handles,IntPtr record,int count,IntPtr data);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate IntPtr MouseProcedure(IntPtr window,uint message,IntPtr wp,IntPtr lp);
     [DllImport("gdi32.dll")] static extern bool EnumEnhMetaFile(IntPtr dc,IntPtr metafile,MetaRecord callback,IntPtr data,IntPtr bounds);
     static int checks;
     static void Eq(int actual,int expected,string label) { if(actual!=expected) throw new Exception(label+": "+actual+" != "+expected); checks++; }
@@ -322,6 +324,230 @@ class VerifyWindowBridge
             finally { ReleaseDC(view.Handle, windowDc); viewField.SetValue(null, IntPtr.Zero); }
         }
         BridgeCall("ReleaseMapSkin");
+    }
+    static IntPtr WheelPosition(IntPtr window, int x, int y)
+    {
+        var point = new WindowedMapBridge.Point { X = x, Y = y };
+        if (!ClientToScreen(window, ref point)) throw new Exception("Cannot locate wheel fixture.");
+        return new IntPtr((point.Y << 16) | (point.X & 0xffff));
+    }
+    static void CheckSidebarMouseOwnership()
+    {
+        var layout = new HdLayout(1280, 900, 1, 1, .2, 73);
+        PixelRect map = layout.Map;
+        Layout(layout);
+        var procedure = typeof(WindowedMapBridge).GetField("viewProcedure", BindingFlags.NonPublic | BindingFlags.Static);
+        var mapSideOfSeam = new WindowedMapBridge.Point { X = map.Right - 7, Y = map.Top + 245 };
+        var toolbarPoint = new IntPtr(((map.Top + 245) << 16) | (map.Right + 11));
+        var mapPoint = new IntPtr((mapSideOfSeam.Y << 16) | mapSideOfSeam.X);
+        int toolbarPresses = 0, toolbarReleases = 0, mapEvents = 0;
+        MouseProcedure original = delegate(IntPtr window, uint message, IntPtr wp, IntPtr lp)
+        {
+            if (message == 0x201)
+            {
+                Eq(unchecked((short)lp.ToInt32()) >= 586 ? 1 : 0, 1, "Builder toolbar receives the press at its native sidebar coordinate");
+                Eq(WindowedMapBridge.CursorToLogical(mapSideOfSeam, true).X, -1000, "toolbar tracking cannot poll the adjacent map proxy");
+                Eq(WindowedMapBridge.EdgeScrollInputBlocked() ? 1 : 0, 1, "toolbar tracking suppresses edge scrolling");
+                toolbarPresses++;
+            }
+            if (message == 0x202) toolbarReleases++;
+            return IntPtr.Zero;
+        };
+        using (var view = new System.Windows.Forms.Form())
+        {
+            procedure.SetValue(null, Marshal.GetFunctionPointerForDelegate(original));
+            WindowedMapBridge.MapActive = delegate { return true; };
+            WindowedMapBridge.MapMouseMessage = NativeMapInput.HandleMouse;
+            WindowedMapBridge.MapCursorToProxy = delegate(int x, int y) { return new WindowedMapBridge.Point { X = 577, Y = 250 }; };
+            NativeMapInput.SetActiveMap(new IntPtr(1));
+            NativeMapInput.SetMapBounds(map.Left, map.Top, map.Width, map.Height);
+            NativeMapInput.OriginalMouseDispatch = delegate { mapEvents++; return IntPtr.Zero; };
+            try
+            {
+                BridgeCall("ViewProcedure", view.Handle, 0x201u, new IntPtr(1), mapPoint);
+                BridgeCall("ViewProcedure", view.Handle, 0x201u, new IntPtr(1), toolbarPoint);
+                Eq(toolbarPresses, 1, "a lost map button-up cannot steal the next Builder toolbar press");
+                BridgeCall("ViewProcedure", view.Handle, 0x200u, new IntPtr(1), mapPoint);
+                BridgeCall("ViewProcedure", view.Handle, 0x202u, IntPtr.Zero, mapPoint);
+                Eq(toolbarReleases, 1, "toolbar keeps the release when the pointer crosses the map edge");
+                Eq(mapEvents, 1, "toolbar tracking never dispatches map orders");
+                Eq(WindowedMapBridge.CursorToLogical(mapSideOfSeam, true).X, 577, "map hover resumes after toolbar release");
+
+                BridgeCall("ViewProcedure", view.Handle, 0x201u, new IntPtr(1), mapPoint);
+                BridgeCall("ViewProcedure", view.Handle, 0x202u, IntPtr.Zero, toolbarPoint);
+                Eq(mapEvents, 3, "map tracking still receives a captured release over the sidebar");
+                BridgeCall("ViewProcedure", view.Handle, 0x201u, new IntPtr(1), toolbarPoint);
+                BridgeCall("ViewProcedure", view.Handle, 0x215u, IntPtr.Zero, IntPtr.Zero);
+                Eq(WindowedMapBridge.CursorToLogical(mapSideOfSeam, true).X, 577, "native capture loss clears toolbar tracking");
+                foreach (uint flag in new uint[] { 0x04, 0x08, 0x10 })
+                    Eq(WindowedMapBridge.WindowTracksPointer(flag, IntPtr.Zero) ? 1 : 0, 1, "Windows menu mode suppresses edge scrolling");
+                Eq(WindowedMapBridge.WindowTracksPointer(0, view.Handle) ? 1 : 0, 1, "native mouse capture suppresses edge scrolling");
+                Eq(WindowedMapBridge.WindowTracksPointer(0x01, IntPtr.Zero) ? 1 : 0, 0, "blinking caret alone allows edge scrolling");
+            }
+            finally
+            {
+                procedure.SetValue(null, IntPtr.Zero);
+                WindowedMapBridge.MapActive = null;
+                WindowedMapBridge.MapMouseMessage = null;
+                WindowedMapBridge.MapCursorToProxy = null;
+                NativeMapInput.Clear();
+                NativeMapInput.OriginalMouseDispatch = null;
+                GC.KeepAlive(original);
+            }
+        }
+    }
+    static void CheckSmoothMapScroll()
+    {
+        var layout = new HdLayout(1281, 902, 1, 1, .2, 72);
+        PixelRect map = layout.Map;
+        Layout(layout);
+        var flags = BindingFlags.NonPublic | BindingFlags.Static;
+        var viewField = typeof(WindowedMapBridge).GetField("viewWindow", flags);
+        var zoomSetter = typeof(WindowedMapBridge).GetProperty("MapZoomLevel", flags).GetSetMethod(true);
+        using (var view = new System.Windows.Forms.Form())
+        using (var frame = new Bitmap(layout.Width, layout.Height))
+        using (Graphics graphics = Graphics.FromImage(frame))
+        {
+            viewField.SetValue(null, view.Handle);
+            try
+            {
+                WindowedMapBridge.MapFrameReady();
+                Eq(WindowedMapBridge.PrepareMapScroll() ? 1 : 0, 1, "completed map can allocate scrolling coverage");
+                foreach (int zoom in new[] { MapZoomGeometry.Native, MapZoomGeometry.Maximum })
+                foreach (int dx in new[] { -64, 64 })
+                foreach (int dy in new[] { -64, 64 })
+                {
+                    zoomSetter.Invoke(null, new object[] { zoom });
+                    int width = MapZoomGeometry.NativeExtent(map.Width, zoom), height = MapZoomGeometry.NativeExtent(map.Height, zoom);
+                    PixelRect coverage = MapScrollGeometry.Coverage(width, height, dx, dy);
+                    using (var native = new Bitmap(coverage.Width, coverage.Height))
+                    {
+                        using (Graphics fill = Graphics.FromImage(native)) fill.Clear(Color.DarkGreen);
+                        IntPtr bitmap = native.GetHbitmap();
+                        try
+                        {
+                            Eq(WindowedMapBridge.PresentNativeMapBitmap(bitmap, 0, 0, coverage.Width, coverage.Height,
+                                10 + coverage.Left, 58 + coverage.Top, true) ? 1 : 0, 1, "capture the new camera plus its guard tiles");
+                        }
+                        finally { DeleteObject(bitmap); }
+                    }
+
+                    int sx = MapScrollGeometry.RemainingPixels(dx, MapScrollGeometry.DurationMs / 2),
+                        sy = MapScrollGeometry.RemainingPixels(dy, MapScrollGeometry.DurationMs / 2);
+                    Eq(sx, dx / 2, "scroll advances through intermediate X positions");
+                    Eq(sy, dy / 2, "scroll advances through intermediate Y positions");
+                    SetPixel(Field("mapDc"), 10 + 100, 58 + 100, 0x005dff);
+                    IntPtr destination = graphics.GetHdc();
+                    try
+                    {
+                        BridgeCall("ComposeFrameAt", destination, true, new WindowedMapBridge.Point { X = sx, Y = sy });
+                        foreach (int x in new[] { map.Left, map.Right - 1 })
+                        foreach (int y in new[] { map.Top, map.Bottom - 1 })
+                            Eq((int)GetPixel(destination, x, y), 0x006400, "intermediate diagonal scroll covers every corner");
+                        int xMoved = map.Left + MapScrollGeometry.DisplayOffset(100 + sx, zoom);
+                        int yMoved = map.Top + MapScrollGeometry.DisplayOffset(100 + sy, zoom);
+                        Eq((int)GetPixel(destination, xMoved, yMoved), 0x005dff, "live unit draw follows the scrolling map");
+                    }
+                    finally { graphics.ReleaseHdc(destination); }
+                }
+                Eq(MapScrollGeometry.WrappedDelta(0, 6848), 64, "scroll across the eastern seam moves one tile");
+                Eq(MapScrollGeometry.WrappedDelta(6848, 0), -64, "scroll across the western seam moves one tile");
+                Eq(MapScrollGeometry.RemainingPixels(64, MapScrollGeometry.DurationMs), 0, "scroll reaches its native camera destination");
+                WindowedMapBridge.AnimateMapScroll(64, 64);
+                Eq(WindowedMapBridge.IsMapScrolling ? 1 : 0, 1, "a scroll starts the window timer");
+                Eq(NativeMapInput.DisplayedScrollOffset.X, 128, "pointer still sees the old camera before the first frame at 2x");
+                long expired = System.Diagnostics.Stopwatch.GetTimestamp() - System.Diagnostics.Stopwatch.Frequency;
+                typeof(WindowedMapBridge).GetField("scrollStarted", flags).SetValue(null, expired);
+                IntPtr finalFrame = graphics.GetHdc();
+                try { WindowedMapBridge.PresentFrame(finalFrame, true); }
+                finally { graphics.ReleaseHdc(finalFrame); }
+                Eq(WindowedMapBridge.IsMapScrolling ? 1 : 0, 0, "the final frame stops the scroll timer");
+                Eq(NativeMapInput.DisplayedScrollOffset.X, 0, "pointer uses the final camera after presentation");
+            }
+            finally
+            {
+                BridgeCall("ReleaseScrollBacking");
+                typeof(WindowedMapBridge).GetField("presentQueued", flags).SetValue(null, false);
+                viewField.SetValue(null, IntPtr.Zero);
+                zoomSetter.Invoke(null, new object[] { MapZoomGeometry.Native });
+                BridgeCall("ReleaseMapSkin");
+            }
+        }
+    }
+    static void CheckMapWheelZoom()
+    {
+        var layout = new HdLayout(1281, 902, 1, 1, .2, 71);
+        PixelRect map = layout.Map;
+        Layout(layout);
+        var flags = BindingFlags.NonPublic | BindingFlags.Static;
+        var viewField = typeof(WindowedMapBridge).GetField("viewWindow", flags);
+        var queued = typeof(WindowedMapBridge).GetField("presentQueued", flags);
+        bool active = true;
+        int zoomChanges = 0, redraws = 0, deltaX = 0, deltaY = 0;
+        WindowedMapBridge.MapActive = delegate { return active; };
+        WindowedMapBridge.MapZoomChanged = delegate(int x, int y) { deltaX += x; deltaY += y; zoomChanges++; };
+        WindowedMapBridge.RenderMap = delegate { redraws++; WindowedMapBridge.MapFrameReady(); };
+        using (var view = new System.Windows.Forms.Form { Location = new Point(-230, 140), StartPosition = System.Windows.Forms.FormStartPosition.Manual })
+        using (var frame = new Bitmap(layout.Width, layout.Height))
+        using (Graphics graphics = Graphics.FromImage(frame))
+        {
+            viewField.SetValue(null, view.Handle);
+            try
+            {
+                IntPtr inside = WheelPosition(view.Handle, map.Left + 371, map.Top + 217);
+                IntPtr sidebar = WheelPosition(view.Handle, map.Right, map.Top + 50);
+                var notch = new IntPtr(120 << 16);
+                Eq(WindowedMapBridge.HandleMapWheelMessage(notch, sidebar) ? 1 : 0, 0, "wheel over sidebar passes to native UI");
+                active = false;
+                Eq(WindowedMapBridge.HandleMapWheelMessage(notch, inside) ? 1 : 0, 0, "overview or management page keeps wheel input");
+                active = true;
+                Eq(WindowedMapBridge.HandleMapWheelMessage(new IntPtr((120 << 16) | 1), inside) ? 1 : 0, 0, "wheel does not interrupt a drag");
+                BridgeCall("ViewProcedure", view.Handle, 0x20au, new IntPtr(60 << 16), inside);
+                Eq(WindowedMapBridge.MapZoomLevel, 4, "high-resolution wheel waits for a full step");
+
+                IntPtr backing = Field("mapDc");
+                for (int x = 0; x < map.Width; x++) SetPixel(backing, 10 + x, 58, (uint)(0x410000 + x));
+                for (int y = 1; y < map.Height; y++) SetPixel(backing, 10, 58 + y, (uint)(0x510000 + y));
+                for (int level = 5; level <= 8; level++)
+                {
+                    BridgeCall("GameProcedure", view.Handle, 0x20au, level == 5 ? new IntPtr(60 << 16) : notch, inside);
+                    Eq(WindowedMapBridge.MapZoomLevel, level, "wheel increases the map by one quarter");
+                    BridgeCall("EnsureMapFrame");
+                    Eq(redraws, level - 4, "zoom forces a fresh map before presentation or input");
+                    IntPtr destination = graphics.GetHdc();
+                    try
+                    {
+                        WindowedMapBridge.ComposeFrame(destination, true);
+                        for (int x = 0; x < map.Width; x++)
+                            Eq((int)GetPixel(destination, map.Left + x, map.Top), 0x410000 + MapZoomGeometry.SourcePixel(x, map.Width, level),
+                                "rendered row matches zoomed hit-testing");
+                        for (int y = 2; y < map.Height; y++)
+                            Eq((int)GetPixel(destination, map.Left, map.Top + y), 0x510000 + MapZoomGeometry.SourcePixel(y, map.Height, level),
+                                "rendered column matches zoomed hit-testing");
+                    }
+                    finally { graphics.ReleaseHdc(destination); }
+                }
+                Eq(deltaX, 186, "2x camera anchor uses the wheel's client X");
+                Eq(deltaY, 109, "2x camera anchor uses the wheel's client Y");
+                Eq(WindowedMapBridge.HandleMapWheelMessage(notch, inside) ? 1 : 0, 1, "wheel at max stays inside the map");
+                Eq(zoomChanges, 4, "maximum zoom avoids an unnecessary redraw");
+                BridgeCall("ViewProcedure", view.Handle, 0x20au, new IntPtr(-600 << 16), inside);
+                Eq(WindowedMapBridge.MapZoomLevel, 4, "fast wheel reversal clamps at 1x");
+                Eq(deltaX, 0, "reversing zoom restores the X anchor");
+                Eq(deltaY, 0, "reversing zoom restores the Y anchor");
+            }
+            finally
+            {
+                viewField.SetValue(null, IntPtr.Zero);
+                queued.SetValue(null, false);
+                typeof(WindowedMapBridge).GetProperty("MapZoomLevel", flags).GetSetMethod(true)
+                    .Invoke(null, new object[] { MapZoomGeometry.Native });
+                WindowedMapBridge.MapActive = null;
+                WindowedMapBridge.MapZoomChanged = null;
+                WindowedMapBridge.RenderMap = null;
+                BridgeCall("ReleaseMapSkin");
+            }
+        }
     }
     static int NativePaneIsShown(IntPtr map) { return 1; }
     static void CheckNativeZoomComposition()
@@ -830,6 +1056,9 @@ class VerifyWindowBridge
             CheckSinglePublish(false);
             CheckAnimatedMapBlits();
             CheckNativeZoomComposition();
+            CheckMapWheelZoom();
+            CheckSmoothMapScroll();
+            CheckSidebarMouseOwnership();
             CheckScaledMapFrame();
             CheckStatusTextDoesNotRepeat(null);
             CheckSidebarFirstFrame(null);

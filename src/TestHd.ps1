@@ -18,8 +18,8 @@ try {
     Run-Test 'TestHdLayout' @('src\MapViewportGeometry.cs','src\HdLayout.cs','tests\TestHdLayout.cs')
     Run-Test 'TestMinimapViewportGeometry' @('src\MapViewportGeometry.cs','src\HdLayout.cs','tests\TestMinimapViewportGeometry.cs')
     Run-Test 'TestNativeMapCache' @('src\NativeMapCache.cs','tests\TestNativeMapCache.cs') @((Join-Path $repo 'ImpII.exe'))
-    Run-Test 'TestNativeMapInput' @('src\NativeMapInput.cs','tests\TestNativeMapInput.cs')
-    Run-Test 'TestNativeMapEdges' @('src\NativeMapInput.cs','tests\TestNativeMapEdges.cs') @((Join-Path $repo 'ImpII.exe'))
+    Run-Test 'TestNativeMapInput' @('src\MapViewportGeometry.cs','src\NativeMapInput.cs','tests\TestNativeMapInput.cs')
+    Run-Test 'TestNativeMapEdges' @('src\MapViewportGeometry.cs','src\HdLayout.cs','src\NativeMapInput.cs','tests\TestNativeMapEdges.cs') @((Join-Path $repo 'ImpII.exe'))
     Run-Test 'TestNativeMapProjection' @('src\MapViewportGeometry.cs','src\HdLayout.cs','src\NativeMapCache.cs','src\NativeMapInput.cs',
         'src\NativeMapRenderer.cs','src\UiTextRenderer.cs','src\WindowedMapBridge.cs','tests\TestNativeMapProjection.cs') @((Join-Path $repo 'ImpII.exe'))
     Run-Test 'TestBuilderResourceCycle' @('src\MapViewportGeometry.cs','src\HdLayout.cs','src\NativeMapCache.cs','src\NativeMapInput.cs',

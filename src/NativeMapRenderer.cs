@@ -4,6 +4,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Diagnostics;
 using System.Globalization;
+using Imp2Net.Graphics;
 
 namespace Imp2Net
 {
@@ -35,6 +36,8 @@ namespace Imp2Net
         delegate void ConvertEdgePoint(IntPtr self,IntPtr point);
         [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
         delegate void SetCamera(IntPtr self, short column, short row, int redraw);
+        [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
+        delegate void ScrollMap(IntPtr self, int direction);
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void NativeInt(int value);
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -50,6 +53,8 @@ namespace Imp2Net
 
         static readonly Draw drawHook = OnDraw;
         static readonly CopyBits copyHook = OnMapCopy;
+        static readonly CopyBits terrainPreviewCopyHook = OnTerrainPreviewCopy;
+        internal const int TerrainPreviewCopySite = 0x543b74, CopyBitsTarget = 0x404e8f;
         static readonly Idle focusHook = OnFocus, transparentHook = OnTransparent;
         static readonly FlashSelection flashHook = OnFlashSelection;
         static readonly SelectionClip selectionClipHook = OnSelectionClip;
@@ -66,6 +71,9 @@ namespace Imp2Net
         static readonly Border borderHook=OnBorder;
         static readonly ConvertEdgePoint edgePointHook=OnEdgePoint;
         static readonly SetCamera capitalCameraHook = OnCapitalCamera;
+        static readonly ScrollMap scrollMapHook = OnScrollMap;
+        internal static readonly int[] ScrollMapSlots = { 0x703b1c, 0x703dac, 0x70403c };
+        internal const int ScrollMapTarget = 0x406fdc;
         internal const int TownLabelStyleTarget = 0x403d28, SeaLabelStyleTarget = 0x401a8c, SeaLabelColorTarget = 0x4029aa;
         internal const int SeaLabelStyleSite = 0x55d74e, SeaLabelColorSite = 0x55d764;
         internal static readonly int[] TownLabelStyleSites = { 0x55ef32, 0x55f107 };
@@ -77,7 +85,10 @@ namespace Imp2Net
         static NativeInt originalSeaLabelColor;
         static ConvertEdgePoint originalEdgePoint;
         static SetCamera originalCapitalCamera, baseCamera;
+        static ScrollMap originalScrollMap;
+        const int SetCameraSlot = 0x218;
         static IntPtr edgePointTarget;
+        static EdgeScrollDwell edgeHover;
         static readonly Dictionary<int, Selection> selections = new Dictionary<int, Selection>();
         static readonly List<Delegate> roots = new List<Delegate>();
         static Draw originalDraw;
@@ -98,6 +109,9 @@ namespace Imp2Net
         static bool selectionNeedsRedraw;
         static IntPtr rectangle = Marshal.AllocHGlobal(16);
         static bool installed, drawing, sizeDirty = true;
+        internal static bool InsideNativeCameraMove { get; private set; }
+        static bool drawingScrollCoverage;
+        static int scrollCameraX, scrollCameraY;
         static bool restoringTerrain;
         static long terrainRestores,terrainRestoreMisses,animationPaints,selectionFlashes;
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -112,9 +126,10 @@ namespace Imp2Net
         public static string Diagnostics()
         {
             double[] times=drawTimes.ToArray(); Array.Sort(times);
-            return String.Format(CultureInfo.InvariantCulture,"frames={0}, recentDrawSamples={1}, drawP50Ms={2:F3}, drawP95Ms={3:F3}, camera=({4},{5}), terrainRestores={6}, terrainRestoreMisses={7}, terrainRestoreErrors={8}, animationPaints={9}, selectionFlashes={10}, mapTextScale={11:F3}",
+            return String.Format(CultureInfo.InvariantCulture,"frames={0}, recentDrawSamples={1}, drawP50Ms={2:F3}, drawP95Ms={3:F3}, camera=({4},{5}), terrainRestores={6}, terrainRestoreMisses={7}, terrainRestoreErrors={8}, animationPaints={9}, selectionFlashes={10}, mapTextScale={11:F3}, mapZoom={12:F2}, nativeViewport={13}x{14}",
                 Frames,times.Length,times.Length==0?0:times[(times.Length-1)/2],times.Length==0?0:times[(int)((times.Length-1)*.95)],
-                active==IntPtr.Zero?0:Marshal.ReadInt32(active,0x64),active==IntPtr.Zero?0:Marshal.ReadInt32(active,0x68),terrainRestores,terrainRestoreMisses,Imp2Net.Graphics.NativeMapCache.RegenerationErrors,animationPaints,selectionFlashes,WindowedMapBridge.MapTextScale);
+                active==IntPtr.Zero?0:Marshal.ReadInt32(active,0x64),active==IntPtr.Zero?0:Marshal.ReadInt32(active,0x68),terrainRestores,terrainRestoreMisses,Imp2Net.Graphics.NativeMapCache.RegenerationErrors,animationPaints,selectionFlashes,WindowedMapBridge.MapTextScale,
+                WindowedMapBridge.MapZoomLevel / (double)MapZoomGeometry.Native, width, height);
         }
 
         public static void Log(string value)
@@ -137,11 +152,13 @@ namespace Imp2Net
                 0xa1,0x8c,0xbc,0x75,0,0x83,0xc0,0x40,0x89,0x54,0x24,0,0x89,0x44,0x24,0x0c });
             foreach (int slot in new int[] { 0x703a14,0x703ca4,0x703f34 })
                 NativePatch.Require(slot, BitConverter.GetBytes(0x409ade));
-            NativePatch.RequireCall(0x55d889, 0x404e8f);
+            NativePatch.RequireCall(0x55d889, CopyBitsTarget);
+            NativePatch.RequireCall(TerrainPreviewCopySite, CopyBitsTarget);
             NativePatch.RequireCall(0x55d800, 0x4028a1);
             NativePatch.Require(0x4b6ce8,new byte[]{0xff,0x90,0x48,1,0,0});
             NativePatch.Require(0x55af3b, new byte[] { 0x2b,0x15,0x48,0xc0,0x75,0 });
             NativePatch.Require(0x703da8, BitConverter.GetBytes(0x40320b));
+            foreach (int slot in ScrollMapSlots) NativePatch.Require(slot, BitConverter.GetBytes(ScrollMapTarget));
             NativePatch.Require(0x40a2ae, NativePatch.Branch(0xe9, 0x40a2ae, 0x55aa30));
             NativePatch.Require(0x71186c,BitConverter.GetBytes(0x402f6d));
             NativePatch.Require(FlashSelectionAddress, FlashSelectionSignature);
@@ -161,7 +178,7 @@ namespace Imp2Net
             // Ask DirectDraw for DDSCL_NORMAL; never switch the desktop mode.
             NativePatch.Write(0x49435a, new byte[] { 0x31,0xc9,0x90 });
             originalDraw = (Draw)Marshal.GetDelegateForFunctionPointer((IntPtr)0x409ade, typeof(Draw));
-            originalCopy = (CopyBits)Marshal.GetDelegateForFunctionPointer((IntPtr)0x404e8f, typeof(CopyBits));
+            originalCopy = (CopyBits)Marshal.GetDelegateForFunctionPointer((IntPtr)CopyBitsTarget, typeof(CopyBits));
             project=(ProjectTile)Marshal.GetDelegateForFunctionPointer((IntPtr)0x4050dd,typeof(ProjectTile));
             originalBorder=(Border)Marshal.GetDelegateForFunctionPointer((IntPtr)0x4028a1,typeof(Border));
             borderColor=(NativeInt)Marshal.GetDelegateForFunctionPointer((IntPtr)0x4010f5,typeof(NativeInt));
@@ -177,6 +194,7 @@ namespace Imp2Net
             NativePatch.ConditionalEsiBlock(0x60efc0,miniIndicatorBytes,miniIndicatorHook,0x60f073);
             foreach (int slot in new int[] { 0x703a14,0x703ca4,0x703f34 }) NativePatch.Pointer(slot, drawHook);
             NativePatch.Write(0x55d889, NativePatch.Branch(0xe8, 0x55d889, Marshal.GetFunctionPointerForDelegate(copyHook).ToInt32()));
+            NativePatch.Write(TerrainPreviewCopySite, NativePatch.Branch(0xe8, TerrainPreviewCopySite, Marshal.GetFunctionPointerForDelegate(terrainPreviewCopyHook).ToInt32()));
             NativePatch.Write(0x55d800,NativePatch.Branch(0xe8,0x55d800,Marshal.GetFunctionPointerForDelegate(borderHook).ToInt32()));
             byte[] edgeCall=new byte[6];
             Array.Copy(NativePatch.Branch(0xe8,0x4b6ce8,Marshal.GetFunctionPointerForDelegate(edgePointHook).ToInt32()),edgeCall,5);
@@ -188,6 +206,8 @@ namespace Imp2Net
             originalCapitalCamera = (SetCamera)Marshal.GetDelegateForFunctionPointer((IntPtr)0x40320b, typeof(SetCamera));
             baseCamera = (SetCamera)Marshal.GetDelegateForFunctionPointer((IntPtr)0x40a2ae, typeof(SetCamera));
             NativePatch.Pointer(0x703da8, capitalCameraHook);
+            originalScrollMap = (ScrollMap)Marshal.GetDelegateForFunctionPointer((IntPtr)ScrollMapTarget, typeof(ScrollMap));
+            foreach (int slot in ScrollMapSlots) NativePatch.Pointer(slot, scrollMapHook);
             // Keep the distinct Old/New World selection implementations.
             int[] selectionSlots = { 0x703ab8,0x703d48,0x703fd8 };
             int[] selectionTargets = { 0x402009,0x403616,0x402009 };
@@ -218,12 +238,13 @@ namespace Imp2Net
                 new byte[] { 0x8b,0x44,0x24,4,0x8b,0x10 }, miniHook), typeof(MiniSize));
             WindowedMapBridge.MapActive = IsActive;
             WindowedMapBridge.SizeChanged = Resize;
+            WindowedMapBridge.MapZoomChanged = ApplyMapZoom;
             WindowedMapBridge.RenderMap = Redraw;
             WindowedMapBridge.RenderMapAnimations = FinishMapFrame;
             Imp2Net.Graphics.NativeMapCache.EnsureTerrain=EnsureTerrain;
             NativeMapInput.MapDestroyed = delegate(IntPtr map) {
                 if (animationMap == map) animationMap = IntPtr.Zero;
-                if (active == map) { active = IntPtr.Zero; mini = IntPtr.Zero; selectionNeedsRedraw = false; }
+                if (active == map) { active = IntPtr.Zero; mini = IntPtr.Zero; selectionNeedsRedraw = false; WindowedMapBridge.CancelMapScroll(); }
             };
             Resize(WindowedMapBridge.ClientWidth, WindowedMapBridge.ClientHeight);
             installed = true;
@@ -290,10 +311,16 @@ namespace Imp2Net
 
         public static void Resize(int clientWidth, int clientHeight)
         {
-            NativeMapInput.SetViewportSize(clientWidth, clientHeight);
-            Imp2Net.Graphics.PixelRect bounds = WindowedMapBridge.Layout.Map;
-            width = bounds.Width; height = bounds.Height;
-            NativeMapInput.SetMapBounds(bounds.Left,bounds.Top,width,height);
+            UpdateMapViewport();
+        }
+
+        static void UpdateMapViewport()
+        {
+            PixelRect bounds = WindowedMapBridge.Layout.Map;
+            int zoom = WindowedMapBridge.MapZoomLevel;
+            width = MapZoomGeometry.NativeExtent(bounds.Width, zoom);
+            height = MapZoomGeometry.NativeExtent(bounds.Height, zoom);
+            NativeMapInput.SetMapBounds(bounds.Left, bounds.Top, bounds.Width, bounds.Height, zoom);
             NativePatch.Write(0x55a756, BitConverter.GetBytes((short)width));
             NativePatch.Write(0x55a75c, BitConverter.GetBytes((short)height));
             byte lastRow = (byte)LastCameraRow(height);
@@ -311,6 +338,28 @@ namespace Imp2Net
             ResizeSeaZoneLines(SeaZoneLineAddress, width, height);
             sizeDirty = true;
             Log("Viewport " + width + "x" + height + "; last camera row=" + lastRow);
+        }
+
+        static void ApplyMapZoom(int sourceDeltaX, int sourceDeltaY)
+        {
+            UpdateMapViewport();
+            Marshal.WriteInt32((IntPtr)0x75c048, width / 64);
+            // The native camera setter repaints before it moves the animator.
+            // Paint once after both are in the new viewport instead.
+            InsideNativeCameraMove = true;
+            try { MoveCameraForZoom(active, sourceDeltaX, sourceDeltaY); }
+            finally { InsideNativeCameraMove = false; }
+        }
+
+        internal static void MoveCameraForZoom(IntPtr map, int sourceDeltaX, int sourceDeltaY)
+        {
+            short column = MapZoomGeometry.AnchoredCameraTile(Marshal.ReadInt32(map, 0x64), sourceDeltaX);
+            short row = MapZoomGeometry.AnchoredCameraTile(Marshal.ReadInt32(map, 0x68), sourceDeltaY);
+            // Use the view's setter so country limits, world wrapping, and
+            // animation positions follow the same rules as native panning.
+            IntPtr target = Marshal.ReadIntPtr(Marshal.ReadIntPtr(map), SetCameraSlot);
+            var setCamera = (SetCamera)Marshal.GetDelegateForFunctionPointer(target, typeof(SetCamera));
+            setCamera(map, column, row, 1);
         }
 
         static int LastCameraRow(int viewportHeight)
@@ -387,6 +436,15 @@ namespace Imp2Net
         {
             if (NativeMapInput.IsParkedMapView(map)) return;
             if (drawing) { originalDraw(map, dirty); return; }
+            if (InsideNativeCameraMove && map == active) return;
+            if (WindowedMapBridge.IsMapScrolling &&
+                (map != active || CameraX(map) != scrollCameraX || CameraY(map) != scrollCameraY))
+                WindowedMapBridge.CancelMapScroll();
+            DrawFullMap(map, new Rect { Right = width, Bottom = height });
+        }
+
+        static void DrawFullMap(IntPtr map, Rect full)
+        {
             active = map;
             animationMap = IntPtr.Zero; // A full draw already contains the current animation frames.
             NativeMapInput.SetActiveMap(map);
@@ -397,15 +455,63 @@ namespace Imp2Net
                 ClampResizedCamera(map);
                 if (mini != IntPtr.Zero) UpdateMini(mini);
             }
-            Rect full = new Rect { Right = width, Bottom = height };
             Marshal.StructureToPtr(full, rectangle, false);
             drawing = true;
             long start=Stopwatch.GetTimestamp();
             WindowedMapBridge.BeginMapDraw();
-            try { DrawMapRegion(map, rectangle); Frames++;WindowedMapBridge.MapFrameReady(); }
+            try { DrawMapRegion(map, rectangle); Frames++;WindowedMapBridge.MapFrameReady(drawingScrollCoverage); }
             finally { WindowedMapBridge.EndMapDraw(); drawing = false;
                 drawTimes.Enqueue((Stopwatch.GetTimestamp()-start)*1000.0/Stopwatch.Frequency);
                 if(drawTimes.Count>600) drawTimes.Dequeue(); }
+        }
+
+        // Native half-tile panning also offsets the final source rectangle.
+        static int CameraX(IntPtr map) { return Marshal.ReadInt32(map, 0x64) + 32 * Marshal.ReadInt32((IntPtr)0x75c050); }
+        static int CameraY(IntPtr map) { return Marshal.ReadInt32(map, 0x68) + 32 * Marshal.ReadInt32((IntPtr)0x75c04c); }
+
+        static void OnScrollMap(IntPtr map, int direction)
+        {
+            if (map != active || !IsActive() || drawing || InsideNativeCameraMove || !WindowedMapBridge.PrepareMapScroll() ||
+                (WindowedMapBridge.UsesLegacyMapFrame(WindowedMapBridge.Layout) && !WindowedMapBridge.EnsureMapFrameArt()))
+            {
+                originalScrollMap(map, direction);
+                return;
+            }
+
+            WindowedMapBridge.CancelMapScroll();
+            int previousX = CameraX(map), previousY = CameraY(map);
+            InsideNativeCameraMove = true;
+            try { originalScrollMap(map, direction); }
+            finally { InsideNativeCameraMove = false; }
+            if (map != active || !IsActive()) return;
+
+            scrollCameraX = CameraX(map); scrollCameraY = CameraY(map);
+            int dx = MapScrollGeometry.WrappedDelta(scrollCameraX, previousX), dy = scrollCameraY - previousY;
+            if (dx == 0 && dy == 0) { WindowedMapBridge.RequestPresent(); return; }
+            if (Math.Abs(dx) > MapScrollGeometry.Guard || Math.Abs(dy) > MapScrollGeometry.Guard)
+            {
+                DrawFullMap(map, new Rect { Right = width, Bottom = height });
+                return;
+            }
+
+            // Draw the union of the old and new viewports after the native
+            // camera and animator have both moved. This includes diagonal corners.
+            drawingScrollCoverage = true;
+            try
+            {
+                PixelRect coverage = MapScrollGeometry.Coverage(width, height, dx, dy);
+                DrawFullMap(map, new Rect { Left = coverage.Left, Top = coverage.Top, Right = coverage.Right, Bottom = coverage.Bottom });
+            }
+            finally { drawingScrollCoverage = false; }
+            WindowedMapBridge.AnimateMapScroll(dx, dy);
+        }
+
+        static void OnTerrainPreviewCopy(IntPtr source, IntPtr destination, IntPtr sourceRect, IntPtr destinationRect, int mode, IntPtr mask)
+        {
+            // A tile without a preview can yield (-64,0)-(0,64) in the atlas.
+            // The dialog has already painted its background, so skip that copy.
+            Rect preview = (Rect)Marshal.PtrToStructure(sourceRect, typeof(Rect));
+            if (preview.Left >= 0 && preview.Top >= 0) originalCopy(source, destination, sourceRect, destinationRect, mode, mask);
         }
 
         static void OnMapCopy(IntPtr source, IntPtr destination, IntPtr sourceRect, IntPtr destinationRect, int mode, IntPtr mask)
@@ -419,15 +525,16 @@ namespace Imp2Net
             Rect dr = (Rect)Marshal.PtrToStructure(destinationRect, typeof(Rect));
             // Native DIB +8 owns the actual HBITMAP. Selecting it briefly and
             // BitBlt-ing avoids StretchDIBits' expensive 16-to-32 conversion path.
-            if(!WindowedMapBridge.PresentNativeMapBitmap(Marshal.ReadIntPtr(dib,8),sr.Left,sr.Top,sr.Right-sr.Left,sr.Bottom-sr.Top,10+dr.Left,58+dr.Top))
-                WindowedMapBridge.PresentNativeMapDib(bits,bmi,sr.Left,sr.Top,sr.Right-sr.Left,sr.Bottom-sr.Top,10+dr.Left,58+dr.Top);
+            if(!WindowedMapBridge.PresentNativeMapBitmap(Marshal.ReadIntPtr(dib,8),sr.Left,sr.Top,sr.Right-sr.Left,sr.Bottom-sr.Top,10+dr.Left,58+dr.Top,drawingScrollCoverage))
+                WindowedMapBridge.PresentNativeMapDib(bits,bmi,sr.Left,sr.Top,sr.Right-sr.Left,sr.Bottom-sr.Top,10+dr.Left,58+dr.Top,drawingScrollCoverage);
         }
         // REA map-frame-body: 0x60A240 copies two masked 58x512 frame
         // strips from world+0x314. Its right offset is permanently 518.
         // Only replace the map Draw call; unrelated frame consumers retain it.
         static void OnBorder(IntPtr self,int x,int y)
         {
-            if(WindowedMapBridge.UsesLegacyMapFrame(WindowedMapBridge.Layout)) { originalBorder(self,x,y); return; }
+            if(WindowedMapBridge.UsesLegacyMapFrame(WindowedMapBridge.Layout) && !drawingScrollCoverage && !WindowedMapBridge.IsMapScrolling)
+            { originalBorder(self,x,y); return; }
             if (WindowedMapBridge.EnsureMapFrameArt()) return;
             IntPtr resources=Marshal.ReadIntPtr((IntPtr)0x75a650);
             IntPtr source=IntPtr.Add(Marshal.ReadIntPtr(resources,0x314),4);
@@ -497,6 +604,8 @@ namespace Imp2Net
         // converts a temporary point, tests a 4px boundary, then throttles and
         // invokes the original directional scroll. Adapt only that temporary
         // point; keep the native guards, direction flags and camera behavior.
+        internal static void ResetEdgeHover() { edgeHover = new EdgeScrollDwell(); }
+
         static void OnEdgePoint(IntPtr view,IntPtr point)
         {
             IntPtr target=Marshal.ReadIntPtr(Marshal.ReadIntPtr(view),0x148);
@@ -505,13 +614,26 @@ namespace Imp2Net
                 edgePointTarget=target;
             }
             originalEdgePoint(view,point);
-            if(!IsActive() || NativeMapInput.PhysicalCursor==null) return;
+            bool detail = IsActive();
+            if ((!detail && !NativeMapInput.IsOceanOverviewVisible) || NativeMapInput.PhysicalCursor == null)
+            {
+                ResetEdgeHover();
+                return;
+            }
             NativeMapInput.Point cursor=NativeMapInput.PhysicalCursor();
-            NativeMapInput.Point edge=NativeMapInput.EdgeScrollPoint(cursor.X,cursor.Y,
-                Marshal.ReadInt32(view,0x34),Marshal.ReadInt32(view,0x38));
-            // The native setter invalidates the whole view even when clamped.
-            // Stop blocked vertical requests before they trigger that redraw.
-            edge=NativeMapInput.LimitVerticalEdge(edge,Marshal.ReadInt32(view,0x38),Marshal.ReadInt32(active,0x68),height);
+            int nativeWidth = Marshal.ReadInt32(view,0x34), nativeHeight = Marshal.ReadInt32(view,0x38);
+            NativeMapInput.Point edge = detail
+                ? NativeMapInput.EdgeScrollPoint(cursor.X, cursor.Y, nativeWidth, nativeHeight)
+                : NativeMapInput.EdgeScrollPoint(WindowedMapBridge.Layout.OverviewMap, cursor.X, cursor.Y, nativeWidth, nativeHeight);
+            // The detail map's native setter invalidates even when clamped.
+            // The ocean view has its own camera and handles its own limits.
+            if (detail) edge = NativeMapInput.LimitVerticalEdge(edge, nativeHeight, Marshal.ReadInt32(active,0x68), height);
+            int direction = NativeMapInput.EdgeDirection(edge, nativeWidth, nativeHeight);
+            bool blocked = direction != 0 && WindowedMapBridge.EdgeScrollInputBlocked();
+            long now = (long)(Stopwatch.GetTimestamp() * (1000.0 / Stopwatch.Frequency));
+            bool ready = edgeHover.IsReady(blocked ? 0 : direction, now);
+            if (direction != 0 && (!ready || (detail && WindowedMapBridge.IsMapScrolling)))
+                edge = new NativeMapInput.Point { X = -1000, Y = -1000 };
             Marshal.StructureToPtr(edge,point,false);
         }
         static void OnFocus(IntPtr animation) { ScopedIdle(animation, originalFocus); }

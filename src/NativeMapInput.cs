@@ -40,6 +40,8 @@ namespace Imp2Net
         private static bool installed;
         private static int viewportWidth = 800, viewportHeight = 600;
         private static int mapLeft=10,mapTop=58,mapWidth=576,mapHeight=512;
+        private static int mapZoomLevel = Graphics.MapZoomGeometry.Native;
+        private static Point displayedScrollOffset;
         internal const int ParkedMapCoordinate = -1000;
         private static int edgeScrollMargin=128;
         public static int EdgeScrollMargin { get { return edgeScrollMargin; } }
@@ -62,15 +64,17 @@ namespace Imp2Net
         public static int LastRow { get; private set; }
         public static int LastSubregion { get; private set; }
         public static bool IsDispatching { get { return dispatchDepth != 0; } }
-        public static bool IsActiveMapVisible
+        internal static bool IsTrackingPointer { get { return pressedButtons != 0; } }
+        public static bool IsActiveMapVisible { get { return IsMapViewShown(false); } }
+        internal static bool IsOceanOverviewVisible { get { return IsMapViewShown(true); } }
+
+        private static bool IsMapViewShown(bool parked)
         {
-            get
-            {
-                IntPtr map = activeMap;
-                if (map == IntPtr.Zero || !installed || isShown == null) return false;
-                int table = Marshal.ReadInt32(map);
-                return (table == 0x703900 || table == 0x703B90 || table == 0x703E20) && !IsParkedMapView(map) && isShown(map) != 0;
-            }
+            IntPtr map = activeMap;
+            if (map == IntPtr.Zero || !installed || isShown == null) return false;
+            int table = Marshal.ReadInt32(map);
+            return (table == 0x703900 || table == 0x703B90 || table == 0x703E20) &&
+                IsParkedMapView(map) == parked && isShown(map) != 0;
         }
 
         internal static bool IsParkedMapView(IntPtr map)
@@ -84,12 +88,17 @@ namespace Imp2Net
         { viewportWidth = Math.Max(800,width); viewportHeight = Math.Max(600,height);
             SetMapBounds(10,58,viewportWidth-224,viewportHeight-88); }
         public static void SetMapBounds(int left,int top,int width,int height)
+        { SetMapBounds(left, top, width, height, Graphics.MapZoomGeometry.Native); }
+        internal static void SetMapBounds(int left, int top, int width, int height, int zoomLevel)
         {
             if(left<0 || top<0 || width<2 || height<2) throw new ArgumentOutOfRangeException("width");
             mapLeft=left;mapTop=top;mapWidth=width;mapHeight=height;
+            mapZoomLevel = zoomLevel;
         }
-        public static void Clear() { activeMap = IntPtr.Zero; pressedButtons = 0; }
+        public static void Clear() { activeMap = IntPtr.Zero; CancelPointerTracking(); }
         public static void Clear(IntPtr map) { if (activeMap == map) Clear(); }
+        internal static void CancelPointerTracking() { pressedButtons = 0; }
+        internal static void KeepPointerButtons(int held) { pressedButtons &= held; }
 
         public static void Validate()
         {
@@ -179,12 +188,9 @@ namespace Imp2Net
                 return false;
             bool inside = physicalX >= mapLeft && physicalX < mapLeft+mapWidth && physicalY >= mapTop && physicalY < mapTop+mapHeight;
             if (!inside && pressedButtons == 0) return false;
-            int button = message >= 0x201 && message <= 0x203 ? 1 : message >= 0x204 && message <= 0x206 ? 2 : message >= 0x207 ? 4 : 0;
-            bool down = message == 0x201 || message == 0x203 || message == 0x204 || message == 0x206 || message == 0x207 || message == 0x209;
-            bool up = message == 0x202 || message == 0x205 || message == 0x208;
-            if (down) pressedButtons |= button;
+            pressedButtons |= ButtonPressed(message);
             Point previous = dispatchPoint;
-            dispatchPoint = new Point { X = physicalX - mapLeft, Y = physicalY - mapTop };
+            dispatchPoint = ToNativeMapPoint(physicalX, physicalY);
             dispatchDepth++;
             RoutedMessages++;
             try
@@ -192,14 +198,27 @@ namespace Imp2Net
                 // Proportional proxy coordinates retain relative edge behavior;
                 // clamping an extended interior point to the old right edge
                 // would spuriously trigger edge scrolling. Only dispatch/hit
-                // testing uses this proxy. Tile decoding remains 1:1.
+                // testing uses this proxy. Tile decoding uses the visible source pixels.
                 int proxyX, proxyY;
                 GetProxyPoint(physicalX, physicalY, out proxyX, out proxyY);
                 OriginalMouseDispatch(message, wParam, proxyX, proxyY);
                 return true;
             }
-            finally { dispatchDepth--; dispatchPoint = previous; if (up) pressedButtons &= ~button; }
+            finally { dispatchDepth--; dispatchPoint = previous; pressedButtons &= ~ButtonReleased(message); }
         }
+
+        internal static int ButtonPressed(uint message)
+        {
+            if (message == 0x201 || message == 0x203) return 1;
+            if (message == 0x204 || message == 0x206) return 2;
+            return message == 0x207 || message == 0x209 ? 4 : 0;
+        }
+
+        internal static int ButtonReleased(uint message)
+        { return message == 0x202 ? 1 : message == 0x205 ? 2 : message == 0x208 ? 4 : 0; }
+
+        internal static int ReportedButtons(int flags)
+        { return (flags & 3) | ((flags & 0x10) >> 2); }
 
         public static bool TryGetProxyPoint(int physicalX, int physicalY, out int proxyX, out int proxyY)
         {
@@ -222,18 +241,35 @@ namespace Imp2Net
             proxyY = 58 + (int)((long)localY * 511 / (height-1));
         }
 
+        private static Point ToNativeMapPoint(int physicalX, int physicalY)
+        {
+            return new Point {
+                X = Graphics.MapZoomGeometry.SourcePixel(physicalX - mapLeft - displayedScrollOffset.X, mapWidth, mapZoomLevel),
+                Y = Graphics.MapZoomGeometry.SourcePixel(physicalY - mapTop - displayedScrollOffset.Y, mapHeight, mapZoomLevel)
+            };
+        }
+
+        internal static void SetDisplayedScrollOffset(int x, int y)
+        { displayedScrollOffset = new Point { X = x, Y = y }; }
+        internal static Point DisplayedScrollOffset { get { return displayedScrollOffset; } }
+
         // Used only by the native autoscroll boundary test, after its normal
         // foreground/modal guards. Pointer dispatch and tile decoding retain
         // their own coordinates. UI panes and points outside the map never pan.
         internal static Point EdgeScrollPoint(int physicalX,int physicalY,int nativeWidth,int nativeHeight)
         {
-            if(activeMap==IntPtr.Zero || physicalX<mapLeft || physicalX>=mapLeft+mapWidth ||
-                physicalY<mapTop || physicalY>=mapTop+mapHeight || nativeWidth<10 || nativeHeight<10)
-                return new Point { X=-1000,Y=-1000 };
-            int band=Math.Min(edgeScrollMargin,Math.Max(1,Math.Min(mapWidth,mapHeight)/4));
+            var map = new Graphics.PixelRect(mapLeft, mapTop, mapLeft + mapWidth, mapTop + mapHeight);
+            return EdgeScrollPoint(map, physicalX, physicalY, nativeWidth, nativeHeight);
+        }
+
+        internal static Point EdgeScrollPoint(Graphics.PixelRect map, int x, int y, int nativeWidth, int nativeHeight)
+        {
+            if (activeMap == IntPtr.Zero || !map.Contains(x, y) || nativeWidth < 10 || nativeHeight < 10)
+                return new Point { X = -1000, Y = -1000 };
+            int band = Math.Min(edgeScrollMargin, Math.Max(1, Math.Min(map.Width, map.Height) / 4));
             return new Point {
-                X=physicalX-mapLeft<band ? 0 : mapLeft+mapWidth-physicalX<=band ? nativeWidth-1 : nativeWidth/2,
-                Y=physicalY-mapTop<band ? 0 : mapTop+mapHeight-physicalY<=band ? nativeHeight-1 : nativeHeight/2
+                X = x - map.Left < band ? 0 : map.Right - x <= band ? nativeWidth - 1 : nativeWidth / 2,
+                Y = y - map.Top < band ? 0 : map.Bottom - y <= band ? nativeHeight - 1 : nativeHeight / 2
             };
         }
         internal static Point LimitVerticalEdge(Point edge,int nativeHeight,int cameraY,int visibleHeight)
@@ -242,6 +278,14 @@ namespace Imp2Net
             int lastRow=Math.Max(0,(3840-visibleHeight)/64)*64;
             if((edge.Y<=4 && cameraY<=0) || (edge.Y>=nativeHeight-4 && cameraY>=lastRow))edge.Y=nativeHeight/2;
             return edge;
+        }
+
+        internal static int EdgeDirection(Point edge, int width, int height)
+        {
+            if (edge.X <= -200 || edge.Y <= -200) return 0;
+            int horizontal = edge.X <= 4 ? 8 : edge.X >= width - 4 ? 4 : 0;
+            int vertical = edge.Y <= 4 ? 1 : edge.Y >= height - 4 ? 2 : 0;
+            return horizontal | vertical;
         }
 
         private static void DecodePoint(IntPtr self, IntPtr point, IntPtr column, IntPtr row, IntPtr subregion)
@@ -260,7 +304,7 @@ namespace Imp2Net
             if (PhysicalCursor != null)
             {
                 Point physical = PhysicalCursor();
-                mapped.X = physical.X - mapLeft; mapped.Y = physical.Y - mapTop;
+                mapped = ToNativeMapPoint(physical.X, physical.Y);
             }
             IntPtr buffer = Marshal.AllocHGlobal(8);
             try
@@ -274,6 +318,23 @@ namespace Imp2Net
                 if (Trace != null) Trace("input map-local=(" + mapped.X + "," + mapped.Y + ") tile=(" + LastColumn + "," + LastRow + "," + LastSubregion + ")");
             }
             finally { Marshal.FreeHGlobal(buffer); }
+        }
+    }
+
+    internal struct EdgeScrollDwell
+    {
+        internal const int DelayMs = 120;
+        int direction;
+        long entered;
+
+        internal bool IsReady(int nextDirection, long now)
+        {
+            if (nextDirection != direction)
+            {
+                direction = nextDirection;
+                entered = now;
+            }
+            return direction != 0 && now - entered >= DelayMs;
         }
     }
 }

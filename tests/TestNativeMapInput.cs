@@ -2,6 +2,7 @@ using System;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using Imp2Net;
+using Imp2Net.Graphics;
 
 class TestNativeMapInput
 {
@@ -18,7 +19,7 @@ class TestNativeMapInput
     static void Check(bool condition, string name) { checks++; if (!condition) throw new Exception(name); }
     static void Main()
     {
-        IntPtr map = Marshal.AllocHGlobal(8), point = Marshal.AllocHGlobal(8);
+        IntPtr map = Marshal.AllocHGlobal(0x2c), point = Marshal.AllocHGlobal(8);
         IntPtr column = Marshal.AllocHGlobal(2), row = Marshal.AllocHGlobal(2), subregion = Marshal.AllocHGlobal(2);
         try
         {
@@ -102,13 +103,47 @@ class TestNativeMapInput
             Check(NativeMapInput.DecoderOverrides==beforeCameraQuery,"camera origin is not counted as a pointer override");
             typeof(NativeMapInput).GetField("original",BindingFlags.NonPublic|BindingFlags.Static).SetValue(null,decoder);
             NativeMapInput.PhysicalCursor=null;
+            NativeMapInput.SetMapBounds(18, 104, 1519, 923, MapZoomGeometry.Maximum);
+            NativeMapInput.OriginalMouseDispatch = delegate(uint message, IntPtr flags, int x, int y)
+            {
+                callDecode(map);
+                if (message == 0x201)
+                    Check(decodedX == 700 && decodedY == 400, "click at 2x reaches the displayed native map pixel");
+                else
+                    Check(decodedX == -1 && decodedY == -1, "captured release uses the live zoomed point outside the map");
+                return IntPtr.Zero;
+            };
+            Check(NativeMapInput.HandleMouse(0x201, IntPtr.Zero, 1419, 905), "zoomed map accepts a click");
+            NativeMapInput.PhysicalCursor = delegate { return new NativeMapInput.Point { X = 17, Y = 103 }; };
+            Check(NativeMapInput.HandleMouse(0x202, IntPtr.Zero, 17, 103), "zoomed drag passes a captured release to the native handler");
+            Check(!NativeMapInput.HandleMouse(0x201, IntPtr.Zero, 1537, 904), "2x zoom keeps physical sidebar hit bounds");
+            NativeMapInput.PhysicalCursor = null;
+            NativeMapInput.SetDisplayedScrollOffset(42, -22);
+            NativeMapInput.OriginalMouseDispatch = delegate
+            {
+                callDecode(map);
+                Check(decodedX == 679 && decodedY == 411, "click at 2x follows the published intermediate scroll frame");
+                return IntPtr.Zero;
+            };
+            Check(NativeMapInput.HandleMouse(0x200, IntPtr.Zero, 1419, 905), "scrolling map accepts pointer input");
+            NativeMapInput.SetDisplayedScrollOffset(0, 0);
             Marshal.WriteInt32(map,0x703900);
+            Marshal.WriteInt32(map,0x24,10); Marshal.WriteInt32(map,0x28,58);
             SetNativeDelegate("isShown","VisibilityFixture");
             SetNativeDelegate("originalFree","FreeFixture");
             typeof(NativeMapInput).GetField("installed",BindingFlags.NonPublic|BindingFlags.Static).SetValue(null,true);
             NativeMapInput.SetActiveMap(map);
             visible=0; Check(!NativeMapInput.IsActiveMapVisible,"hidden map suppresses input/composition");
             visible=1; Check(NativeMapInput.IsActiveMapVisible,"shown map enables input/composition");
+            Check(!NativeMapInput.IsOceanOverviewVisible, "detail view does not enable overview panning");
+            Marshal.WriteInt32(map, 0x24, NativeMapInput.ParkedMapCoordinate);
+            Marshal.WriteInt32(map, 0x28, NativeMapInput.ParkedMapCoordinate);
+            Check(!NativeMapInput.IsActiveMapVisible && NativeMapInput.IsOceanOverviewVisible, "parked detail pane enables overview panning");
+            visible = 0;
+            Check(!NativeMapInput.IsOceanOverviewVisible, "hidden map does not enable overview panning");
+            visible = 1;
+            Marshal.WriteInt32(map, 0x24, 10);
+            Marshal.WriteInt32(map, 0x28, 58);
             Marshal.WriteInt32(map,0x12345678);
             Check(!NativeMapInput.IsActiveMapVisible,"changed map class rejected before native predicate");
             Marshal.WriteInt32(map,0x703900);

@@ -12,6 +12,11 @@ class TestMinimapViewportGeometry
         PixelRect hd=MinimapViewportGeometry.Calculate(4160,1344,1012,795,33,12);
         Check(hd.Width==32 && hd.Height==25,"HD marker uses independent fractional tile spans");
         Check(hd.Left==64 && hd.Top==18,"HD camera origin stays aligned");
+        PixelRect zoomed = MinimapViewportGeometry.Calculate(4160, 1344,
+            MapZoomGeometry.NativeExtent(1013, MapZoomGeometry.Maximum),
+            MapZoomGeometry.NativeExtent(797, MapZoomGeometry.Maximum), 33, 12);
+        Check(zoomed.Width == 16 && zoomed.Height == 12, "2x minimap marker covers the smaller native viewport");
+        Check(zoomed.Left == hd.Left && zoomed.Top == hd.Top, "zoomed marker retains the native camera origin");
         PixelRect wrap=MinimapViewportGeometry.Calculate(0,0,1012,795,100,0);
         Check(wrap.Left==16 && wrap.Top==0,"horizontal seam and north limit");
         Check(MinimapViewportGeometry.Calculate(6912,0,1012,795,100,0).Left==wrap.Left,"equivalent wrapped camera");

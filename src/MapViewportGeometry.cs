@@ -2,6 +2,58 @@ using System;
 
 namespace Imp2Net.Graphics
 {
+    internal static class MapZoomGeometry
+    {
+        // Each level adds one quarter of the native display scale.
+        internal const int Native = 4, Maximum = 8;
+
+        internal static int NativeExtent(int displayPixels, int level)
+        { return (displayPixels * Native + level - 1) / level; }
+
+        internal static int StretchedExtent(int nativePixels, int level)
+        { return nativePixels * level / Native; }
+
+        internal static int SourcePixel(int displayPixel, int displayExtent, int level)
+        {
+            if (level == Native) return displayPixel;
+            int sourceExtent = NativeExtent(displayExtent, level);
+            // COLORONCOLOR samples the source position of the destination pixel's center.
+            return (int)Math.Floor((displayPixel + 0.5) * sourceExtent / StretchedExtent(sourceExtent, level));
+        }
+
+        internal static short AnchoredCameraTile(int cameraPixels, int sourceDelta)
+        {
+            int tileDelta = (int)Math.Round(sourceDelta / 64.0, MidpointRounding.AwayFromZero);
+            return (short)(cameraPixels / 64 + tileDelta);
+        }
+    }
+
+    internal static class MapScrollGeometry
+    {
+        internal const int Guard = 64, DurationMs = 100;
+
+        internal static int WrappedDelta(int current, int previous)
+        {
+            int delta = current - previous;
+            int period = MapViewportGeometry.WorldWidthPixels;
+            if (delta > period / 2) return delta - period;
+            if (delta < -period / 2) return delta + period;
+            return delta;
+        }
+
+        internal static int RemainingPixels(int delta, double elapsedMs)
+        {
+            double remaining = Math.Max(0, Math.Min(1, 1 - elapsedMs / DurationMs));
+            return (int)Math.Round(delta * remaining, MidpointRounding.AwayFromZero);
+        }
+
+        internal static int DisplayOffset(int nativePixels, int zoom)
+        { return (int)Math.Round(nativePixels * (zoom / (double)MapZoomGeometry.Native), MidpointRounding.AwayFromZero); }
+
+        internal static PixelRect Coverage(int width, int height, int dx, int dy)
+        { return new PixelRect(Math.Min(0, -dx), Math.Min(0, -dy), width + Math.Max(0, -dx), height + Math.Max(0, -dy)); }
+    }
+
     public static class MinimapViewportGeometry
     {
         // The native world bitmap uses two minimap pixels per 64px terrain
